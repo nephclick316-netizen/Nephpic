@@ -1,0 +1,29 @@
+[package]
+name = "nephpic-engine-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# The painting commands of the engine (nephpic#15710): brushes, erasers, retouching, fills,
+# gradients, red eye, samplers, stamps and the Move tool's picking. Built on nephpic-engine-core.
+[dependencies]
+nephpic-engine-core = { workspace = true }
+craft-cms = { workspace = true }
+nephpic-algo = { workspace = true }
+nephpic-color = { workspace = true }
+nephpic-compose = { workspace = true }
+nephpic-doc = { workspace = true }
+nephpic-geom = { workspace = true }
+nephpic-io = { workspace = true }
+nephpic-paint = { workspace = true }
+nephpic-raster = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Core's allocation failpoints, which the brush and fill tests arm.
+[dev-dependencies]
+nephpic-engine-core = { workspace = true, features = ["failpoints"] }

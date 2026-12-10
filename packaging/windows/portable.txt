@@ -1,0 +1,9 @@
+Nephpic portable mode
+
+While this file sits next to nephpic.exe, Nephpic keeps its preferences, brush presets,
+crash-recovery autosaves and startup state in the NephpicData folder beside it, and writes
+nothing to %APPDATA% or %LOCALAPPDATA%. Copy the whole folder to move Nephpic with its settings.
+
+Delete this file to use the normal per-user folders instead: %APPDATA%\Nephpic for settings
+and %LOCALAPPDATA%\Nephpic\Recovery for crash-recovery autosaves. If NephpicData can't be
+written (for example on a read-only drive), Nephpic says so and uses those folders instead.

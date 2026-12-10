@@ -1,0 +1,49 @@
+[package]
+name = "nephpic-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# Not `src/lib.rs`: the engine's sources moved to crates/engine-core/src, and with the old path gone
+# git carries open branches' edits of `src/lib.rs` to `crates/engine-core/src/lib.rs` (nephpic#15710).
+[lib]
+path = "src/facade.rs"
+
+[features]
+# Real-file corpus tests (opt-in; `cargo xtask test-corpus`). Fail when the corpus is missing.
+corpus = ["nephpic-engine-vector/corpus"]
+
+# The engine's code and dependencies live in the engine crates; this crate re-exports them.
+[dependencies]
+nephpic-engine-core = { workspace = true }
+nephpic-engine-paint = { workspace = true }
+nephpic-engine-vector = { workspace = true }
+
+# What tests/ and examples/ use.
+[dev-dependencies]
+craft-affinity = { workspace = true, features = ["synth"] }
+craft-cms = { workspace = true }
+craft-develop-model = { workspace = true }
+craft-psd = { workspace = true }
+flate2 = { workspace = true }
+nephpic-algo = { workspace = true }
+nephpic-codecs = { workspace = true }
+nephpic-color = { workspace = true }
+nephpic-compose = { workspace = true }
+nephpic-doc = { workspace = true }
+nephpic-format = { workspace = true }
+nephpic-geom = { workspace = true }
+nephpic-io = { workspace = true, features = ["testgen"] }
+nephpic-paint = { workspace = true }
+nephpic-raster = { workspace = true }
+nephpic-testkit = { workspace = true }
+nephpic-text = { workspace = true }
+nephpic-vector = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+exr = { version = "1.73", default-features = false }
+tempfile = "3"
