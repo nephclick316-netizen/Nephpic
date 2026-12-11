@@ -53,10 +53,16 @@ enum Palette {
     SoftDark,
     /// A low-contrast light theme: pale violet-grey surfaces, softened dark text and a periwinkle accent.
     SoftLight,
+    /// Nephclick Light: warm alabaster canvas, crisp white rounded cards, obsidian pills, vermilion accent.
+    NephclickLight,
+    /// Nephclick Dark: deep obsidian surfaces, elevated slate cards, ivory pills, vermilion accent.
+    NephclickDark,
 }
 
 impl Palette {
-    const ALL: [Palette; 14] = [
+    const ALL: [Palette; 16] = [
+        Palette::NephclickLight,
+        Palette::NephclickDark,
         Palette::Pro,
         Palette::ProMedium,
         Palette::ProLightGray,
@@ -76,6 +82,8 @@ impl Palette {
     /// The suite theme id and mode the palette draws.
     fn theme(self) -> (&'static str, bool) {
         match self {
+            Palette::NephclickLight => ("craft.nephclick", false),
+            Palette::NephclickDark => ("craft.nephclick", true),
             Palette::ProMedium => ("craft.artcraft", true),
             Palette::Pro => ("craft.pro", true),
             Palette::ProLight => ("craft.pro", false),
@@ -95,6 +103,8 @@ impl Palette {
 
     fn label(self) -> &'static str {
         match self {
+            Palette::NephclickLight => "Nephclick Light",
+            Palette::NephclickDark => "Nephclick Dark",
             Palette::Pro => "Pro (Dark)",
             Palette::ProMedium => "Pro (Medium Gray)",
             Palette::ProLightGray => "Pro (Light Gray)",
@@ -113,12 +123,28 @@ impl Palette {
     }
 
     /// The Light Theme row of the Appearance settings, in Nephpic's order.
-    const LIGHT_ROW: [Palette; 7] =
-        [Palette::ProLight, Palette::ProLightGray, Palette::StudioLight, Palette::Classic, Palette::Adwaita, Palette::BreezeLight, Palette::SoftLight];
+    const LIGHT_ROW: [Palette; 8] = [
+        Palette::NephclickLight,
+        Palette::ProLight,
+        Palette::ProLightGray,
+        Palette::StudioLight,
+        Palette::Classic,
+        Palette::Adwaita,
+        Palette::BreezeLight,
+        Palette::SoftLight,
+    ];
 
     /// The Dark Theme row, in Nephpic's order.
-    const DARK_ROW: [Palette; 7] =
-        [Palette::ProMedium, Palette::Pro, Palette::Studio, Palette::SolarizedDark, Palette::AdwaitaDark, Palette::BreezeDark, Palette::SoftDark];
+    const DARK_ROW: [Palette; 8] = [
+        Palette::NephclickDark,
+        Palette::ProMedium,
+        Palette::Pro,
+        Palette::Studio,
+        Palette::SolarizedDark,
+        Palette::AdwaitaDark,
+        Palette::BreezeDark,
+        Palette::SoftDark,
+    ];
 
     /// Photoshop's four interface brightnesses, darkest first.
     const BRIGHTNESSES: [Palette; 4] = [Palette::Pro, Palette::ProMedium, Palette::ProLightGray, Palette::ProLight];
@@ -157,9 +183,9 @@ impl PartialEq for AppTheme {
 }
 
 impl Default for AppTheme {
-    /// The suite default, Pro (Medium Gray).
+    /// Default to Nephclick Light (warm alabaster, crisp cards, vermilion accent).
     fn default() -> Self {
-        Self::from(Palette::ProMedium)
+        Self::from(Palette::NephclickLight)
     }
 }
 
@@ -179,6 +205,7 @@ macro_rules! palette_themes {
 }
 
 palette_themes! {
+    nephclick_light => NephclickLight, nephclick_dark => NephclickDark,
     pro => Pro, pro_medium => ProMedium, pro_light_gray => ProLightGray, pro_light => ProLight,
     studio => Studio, studio_light => StudioLight, classic => Classic, solarized_dark => SolarizedDark,
     adwaita => Adwaita, adwaita_dark => AdwaitaDark, breeze_light => BreezeLight, breeze_dark => BreezeDark,
@@ -187,17 +214,17 @@ palette_themes! {
 
 impl AppTheme {
     /// The themes Nephpic has palettes for, in the order of its Appearance settings.
-    pub fn all() -> [AppTheme; 14] {
+    pub fn all() -> [AppTheme; 16] {
         Palette::ALL.map(AppTheme::from)
     }
 
     /// The themes the Light Theme row of the Appearance settings offers, in its order.
-    pub fn light_row() -> [AppTheme; 7] {
+    pub fn light_row() -> [AppTheme; 8] {
         Palette::LIGHT_ROW.map(AppTheme::from)
     }
 
     /// The themes the Dark Theme row offers, in its order.
-    pub fn dark_row() -> [AppTheme; 7] {
+    pub fn dark_row() -> [AppTheme; 8] {
         Palette::DARK_ROW.map(AppTheme::from)
     }
 
@@ -424,6 +451,82 @@ impl Tokens {
                 tab_strip: Color32::from_rgb(226, 226, 226),
                 row_selected: Color32::from_rgb(204, 204, 204),
                 ..Tokens::for_palette(Palette::Pro)
+            },
+            Palette::NephclickLight => Tokens {
+                dark: false,
+                chrome: Color32::from_rgb(244, 244, 242),
+                canvas: Color32::from_rgb(236, 236, 232),
+                dock: Color32::from_rgb(244, 244, 242),
+                card: Color32::from_rgb(255, 255, 255),
+                card_border: Color32::from_rgb(232, 232, 228),
+                field: Color32::from_rgb(247, 247, 245),
+                field_border: Color32::from_rgb(224, 224, 219),
+                hover: Color32::from_rgb(238, 238, 234),
+                pressed: Color32::from_rgb(226, 226, 221),
+                text: Color32::from_rgb(20, 21, 23),
+                text_dim: Color32::from_rgb(104, 107, 114),
+                text_faint: Color32::from_rgb(148, 151, 158),
+                icon: Color32::from_rgb(44, 46, 51),
+                accent: Color32::from_rgb(232, 77, 36),
+                accent_soft: Color32::from_rgba_unmultiplied(232, 77, 36, 30),
+                accent_border: Color32::from_rgba_unmultiplied(232, 77, 36, 110),
+                accent_text: Color32::from_rgb(194, 54, 18),
+                separator: Color32::from_rgb(232, 232, 228),
+                shadow: Color32::from_black_alpha(26),
+                primary_bg: Color32::from_rgb(17, 17, 19),
+                primary_text: Color32::from_rgb(255, 255, 255),
+                danger: Color32::from_rgb(214, 56, 56),
+                warning: Color32::from_rgb(206, 134, 24),
+                radius_sm: 8.0,
+                radius: 12.0,
+                radius_lg: 18.0,
+                bevel: false,
+                pro: false,
+                tab_strip: Color32::TRANSPARENT,
+                row_selected: Color32::from_rgba_unmultiplied(232, 77, 36, 24),
+                histogram_bg: Color32::from_rgb(240, 240, 236),
+                histogram_level: 70,
+                caption_close: Color32::from_rgb(214, 56, 56),
+                caption_close_text: Color32::WHITE,
+                scrim: Color32::from_black_alpha(70),
+            },
+            Palette::NephclickDark => Tokens {
+                dark: true,
+                chrome: Color32::from_rgb(17, 18, 20),
+                canvas: Color32::from_rgb(12, 13, 15),
+                dock: Color32::from_rgb(17, 18, 20),
+                card: Color32::from_rgb(26, 28, 32),
+                card_border: Color32::from_rgb(42, 45, 51),
+                field: Color32::from_rgb(33, 36, 42),
+                field_border: Color32::from_rgb(54, 58, 66),
+                hover: Color32::from_rgb(40, 44, 52),
+                pressed: Color32::from_rgb(50, 54, 64),
+                text: Color32::from_rgb(243, 244, 246),
+                text_dim: Color32::from_rgb(156, 163, 175),
+                text_faint: Color32::from_rgb(107, 114, 128),
+                icon: Color32::from_rgb(209, 213, 219),
+                accent: Color32::from_rgb(240, 90, 48),
+                accent_soft: Color32::from_rgba_unmultiplied(240, 90, 48, 42),
+                accent_border: Color32::from_rgba_unmultiplied(240, 90, 48, 120),
+                accent_text: Color32::from_rgb(255, 148, 118),
+                separator: Color32::from_rgb(40, 43, 49),
+                shadow: Color32::from_black_alpha(150),
+                primary_bg: Color32::from_rgb(244, 244, 242),
+                primary_text: Color32::from_rgb(17, 18, 20),
+                danger: Color32::from_rgb(244, 92, 92),
+                warning: Color32::from_rgb(244, 186, 72),
+                radius_sm: 8.0,
+                radius: 12.0,
+                radius_lg: 18.0,
+                bevel: false,
+                pro: false,
+                tab_strip: Color32::TRANSPARENT,
+                row_selected: Color32::from_rgba_unmultiplied(240, 90, 48, 34),
+                histogram_bg: Color32::from_rgb(14, 15, 18),
+                histogram_level: 225,
+                caption_close: Color32::from_rgb(214, 56, 56),
+                caption_close_text: Color32::WHITE,
+                scrim: Color32::from_black_alpha(130),
             },
             Palette::Pro => Tokens {
                 dark: kind.is_dark(),

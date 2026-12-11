@@ -221,6 +221,10 @@ fn answer(app: &mut NephpicApp, ui: &egui::Ui, tool: Tool, end: End, out: &BarOu
 /// The bar's members in order: Home, the tool icon, then the active tool's options.
 fn body(app: &mut NephpicApp, ui: &mut egui::Ui) {
     lead(app, ui);
+    if app.ui.split_compare.active {
+        crate::split_compare::options_bar_ui(app, ui);
+        return;
+    }
     // A Layer Style page a drag on the image edits says so (#14985).
     if let Some(h) = crate::dialogs::canvas_input::drag_hint(app) {
         crate::option_cells::hint(ui, h);

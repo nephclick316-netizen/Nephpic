@@ -1,48 +1,444 @@
-//! The Home screen: the framework start page with Nephpic's recent files, links and drop hint, and the Home rule
-//! the options bar's button, the rail's Home link and `window.home` share.
+//! The Home screen: Nephclick design language (Light & Dark), Recent Projects & Files in cards,
+//! and auto-scanned recent computer folders (Desktop, Downloads, Pictures) in cards.
+//! No external Website, Discord, or GitHub links.
 
-use craft::behavior::IconId;
-use craft::ui::contract::Bind;
-use craft::ui::runtime::env::Label;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use craft::ui::primitives::{Priority, TextureState, ThumbRequest};
 use craft::ui::runtime::overlay::{self, OpenFilter};
-use craft::ui::shell::{StartAction, StartLink, StartScreen};
+use craft::ui::shell::{StartAction, ThumbKey};
+use egui::{Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use super::NephpicApp;
 
-/// Recent files listed on the Home screen.
-const HOME_RECENT: usize = 11;
+/// Recent projects listed on the Home screen.
+const HOME_RECENT: usize = 16;
 
-/// The recent cards keep one size, as many to a row as fit (six on a desktop window), instead of growing to fill it:
-/// a factor on the card thumbnail.
-const HOME_CARD_ZOOM: f32 = 1.65;
+/// Max images shown from auto-scanned computer folders.
+const HOME_FOLDER_LIMIT: usize = 24;
 
-/// The Home screen in the document area. The recent list is empty on the web, which has no paths to reopen, and with
-/// Show Home Recent Files off.
+/// How long a scanned folder list stays cached before re-reading the filesystem.
+const FOLDER_RESCAN_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeTab {
+    All,
+    RecentProjects,
+    Desktop,
+    Downloads,
+    Pictures,
+}
+
+impl HomeTab {
+    const ALL: [Self; 5] = [Self::All, Self::RecentProjects, Self::Desktop, Self::Downloads, Self::Pictures];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Overview",
+            Self::RecentProjects => "Recent Projects",
+            Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads",
+            Self::Pictures => "Pictures",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FolderImageEntry {
+    path: PathBuf,
+    name: String,
+    folder_label: &'static str,
+    ext: String,
+    modified: SystemTime,
+}
+
+#[derive(Clone)]
+struct HomeUiState {
+    active_tab: HomeTab,
+    search: String,
+    cached_folders: Vec<FolderImageEntry>,
+    last_scan: Option<Instant>,
+}
+
+impl Default for HomeUiState {
+    fn default() -> Self {
+        Self { active_tab: HomeTab::All, search: String::new(), cached_folders: Vec::new(), last_scan: None }
+    }
+}
+
+fn home_state_id() -> egui::Id {
+    egui::Id::unique("nephclick_home_ui_state")
+}
+
+fn is_supported_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "psd" | "psb" | "pcraft" | "heic" | "heif" | "tif" | "tiff" | "bmp" | "gif" | "svg" | "avif" | "tga" | "qoi"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_recent_computer_folders() -> Vec<FolderImageEntry> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let targets: [(&'static str, PathBuf); 3] = [("Desktop", home.join("Desktop")), ("Downloads", home.join("Downloads")), ("Pictures", home.join("Pictures"))];
+    let mut entries = Vec::new();
+    for (label, dir) in targets {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { continue };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext_os) = path.extension().and_then(|e| e.to_str()) else { continue };
+            if !is_supported_image_ext(ext_os) {
+                continue;
+            }
+            let ext = ext_os.to_ascii_uppercase();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Untitled").to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            entries.push(FolderImageEntry { path, name, folder_label: label, ext, modified });
+        }
+    }
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+    entries.truncate(HOME_FOLDER_LIMIT);
+    entries
+}
+
+#[cfg(target_arch = "wasm32")]
+fn scan_recent_computer_folders() -> Vec<FolderImageEntry> {
+    Vec::new()
+}
+
+/// The Home screen in the document area.
 pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+    let t = crate::theme::Tokens::get(&ctx);
+    let mut state = ctx.data_mut(|d| d.get_temp::<HomeUiState>(home_state_id()).unwrap_or_default());
+
+    // Refresh computer folder scan periodically.
+    let needs_scan = state.last_scan.is_none_or(|ts| ts.elapsed() >= FOLDER_RESCAN_INTERVAL);
+    if needs_scan {
+        state.cached_folders = scan_recent_computer_folders();
+        state.last_scan = Some(Instant::now());
+    }
+
     let show_recent = !cfg!(target_arch = "wasm32") && app.session.prefs().interface.show_home_recent_files;
     let recent = if show_recent { crate::home_recent_ui::recent_files(app, HOME_RECENT) } else { Vec::new() };
     let thumbs = crate::home_recent_ui::thumbnails(&ctx);
-    // The source reads the app, so the page binds copies of the view and the sort and they are written back after.
-    let (mut view, mut sort) = (app.ui.chrome.home_recent_view, app.ui.chrome.home_recent_sort);
-    let links = links();
-    let footer = footer_links();
-    let actions = {
-        let source = crate::home_recent_ui::source(app, &ctx);
-        StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
-            .thumbnails(&thumbs, &source)
-            .links(&links[..])
-            .home_layout(Label::from(crate::native_menu::APP_NAME), &footer[..])
-            .max_recent(HOME_RECENT)
-            .card_zoom(HOME_CARD_ZOOM)
-            .drop_hint(Label::from(tl!("Drop an image or PSD anywhere to open it.")))
-            .show(ui)
-            .actions
-    };
-    app.ui.chrome.home_recent_view = view;
-    app.ui.chrome.home_recent_sort = sort;
-    for action in actions {
-        // The recent list's own actions and Open; New is the New Document dialog's, Show in Folder the platform's.
+
+    let mut pending_actions: Vec<StartAction> = Vec::new();
+    let mut open_ai = false;
+    let mut open_palette = false;
+    let mut open_prefs = false;
+    let mut switch_theme: Option<crate::theme::AppTheme> = None;
+
+    // Outer alabaster / obsidian canvas fill
+    let full_rect = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(full_rect, CornerRadius::ZERO, t.chrome);
+
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            // ---- Left floating pill rail (reference design language) ----
+            let rail_w = 56.0;
+            ui.allocate_ui_with_layout(Vec2::new(rail_w, ui.available_height()), Layout::top_down(Align::Center), |ui| {
+                // Brand badge circle in signature vermilion-orange
+                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                ui.painter().circle_filled(badge_rect.center(), 20.0, t.accent);
+                ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, "N", FontId::proportional(18.0), Color32::WHITE);
+
+                ui.add_space(14.0);
+
+                // Light / Dark floating pill switcher
+                egui::Frame::NONE
+                    .fill(t.card)
+                    .stroke(Stroke::new(1.0, t.card_border))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let sun_bg = if !t.dark { t.primary_bg } else { Color32::TRANSPARENT };
+                            let sun_fg = if !t.dark { t.primary_text } else { t.icon };
+                            if rail_circle_btn(ui, "☀", "Nephclick Light Mode", sun_bg, sun_fg) {
+                                switch_theme = Some(crate::theme::AppTheme::nephclick_light());
+                            }
+                            ui.add_space(4.0);
+                            let moon_bg = if t.dark { t.primary_bg } else { Color32::TRANSPARENT };
+                            let moon_fg = if t.dark { t.primary_text } else { t.icon };
+                            if rail_circle_btn(ui, "☾", "Nephclick Dark Mode", moon_bg, moon_fg) {
+                                switch_theme = Some(crate::theme::AppTheme::nephclick_dark());
+                            }
+                        });
+                    });
+
+                ui.add_space(14.0);
+
+                // Main vertical navigation pill
+                egui::Frame::NONE
+                    .fill(t.card)
+                    .stroke(Stroke::new(1.0, t.card_border))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(egui::Margin::symmetric(6, 8))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let _ = rail_circle_btn(ui, "⌂", "Home", t.primary_bg, t.primary_text);
+                            ui.add_space(6.0);
+                            if rail_circle_btn(ui, "+", "New Document", Color32::TRANSPARENT, t.icon) {
+                                pending_actions.push(StartAction::New);
+                            }
+                            ui.add_space(6.0);
+                            if rail_circle_btn(ui, "📂", "Open File", Color32::TRANSPARENT, t.icon) {
+                                pending_actions.push(StartAction::Open);
+                            }
+                            ui.add_space(6.0);
+                            if rail_circle_btn(ui, "✦", "Nephclick AI Agent", t.accent_soft, t.accent) {
+                                open_ai = true;
+                            }
+                            ui.add_space(6.0);
+                            if rail_circle_btn(ui, "🎨", "Color Palette", Color32::TRANSPARENT, t.icon) {
+                                open_palette = true;
+                            }
+                            ui.add_space(6.0);
+                            if rail_circle_btn(ui, "⚙", "Preferences", Color32::TRANSPARENT, t.icon) {
+                                open_prefs = true;
+                            }
+                        });
+                    });
+            });
+
+            ui.add_space(20.0);
+
+            // ---- Main content column ----
+            ui.vertical(|ui| {
+                // Top floating pill navigation bar + search box
+                ui.horizontal(|ui| {
+                    egui::Frame::NONE
+                        .fill(t.card)
+                        .stroke(Stroke::new(1.0, t.card_border))
+                        .corner_radius(CornerRadius::same(24))
+                        .inner_margin(egui::Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for tab in HomeTab::ALL {
+                                    let active = state.active_tab == tab;
+                                    let bg = if active { t.primary_bg } else { Color32::TRANSPARENT };
+                                    let fg = if active { t.primary_text } else { t.text_dim };
+                                    let btn = egui::Button::new(RichText::new(tab.label()).size(13.0).color(fg))
+                                        .fill(bg)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(18))
+                                        .min_size(Vec2::new(0.0, 32.0));
+                                    if ui.add(btn).clicked() {
+                                        state.active_tab = tab;
+                                    }
+                                }
+                            });
+                        });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(t.card)
+                            .stroke(Stroke::new(1.0, t.card_border))
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.search)
+                                        .hint_text("Search files & folders…")
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(200.0),
+                                );
+                            });
+                    });
+                });
+
+                ui.add_space(22.0);
+
+                // Hero greeting + quick actions row
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Welcome to Nephpic").size(28.0).strong().color(t.text));
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Open a recent project, browse your local image folders, or prompt Nephclick AI.")
+                                .size(13.5)
+                                .color(t.text_dim),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let ai_btn = egui::Button::new(RichText::new("✦ Nephclick AI").size(13.5).strong().color(Color32::WHITE))
+                            .fill(t.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(20))
+                            .min_size(Vec2::new(132.0, 38.0));
+                        if ui.add(ai_btn).clicked() {
+                            open_ai = true;
+                        }
+
+                        let open_btn = egui::Button::new(RichText::new("Open File…").size(13.5).color(t.text))
+                            .fill(t.card)
+                            .stroke(Stroke::new(1.0, t.card_border))
+                            .corner_radius(CornerRadius::same(20))
+                            .min_size(Vec2::new(112.0, 38.0));
+                        if ui.add(open_btn).clicked() {
+                            pending_actions.push(StartAction::Open);
+                        }
+
+                        let new_btn = egui::Button::new(RichText::new("+ New Document").size(13.5).strong().color(t.primary_text))
+                            .fill(t.primary_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(20))
+                            .min_size(Vec2::new(142.0, 38.0));
+                        if ui.add(new_btn).clicked() {
+                            pending_actions.push(StartAction::New);
+                        }
+                    });
+                });
+
+                ui.add_space(18.0);
+
+                // Scrollable cards area
+                let query = state.search.trim().to_ascii_lowercase();
+                let source = crate::home_recent_ui::source(app, &ctx);
+
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // 1. Recent Projects & Files section
+                    let show_recent_section = matches!(state.active_tab, HomeTab::All | HomeTab::RecentProjects);
+                    if show_recent_section {
+                        let filtered_recent: Vec<_> = recent
+                            .iter()
+                            .filter(|r| query.is_empty() || r.name.to_ascii_lowercase().contains(&query))
+                            .collect();
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Recent Projects & Files").size(16.0).strong().color(t.text));
+                            ui.add_space(6.0);
+                            pill_badge(ui, &format!("{}", filtered_recent.len()), t.accent_soft, t.accent_text);
+                            if !recent.is_empty() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Clear Recent").size(12.0).color(t.text_dim)).frame(false))
+                                        .clicked()
+                                    {
+                                        pending_actions.push(StartAction::ClearRecent);
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        if filtered_recent.is_empty() {
+                            empty_card(ui, &t, "No recent projects yet. Create a new document or drop an image anywhere to begin.");
+                        } else {
+                            render_card_grid(ui, &ctx, &t, &thumbs, &source, filtered_recent.len(), |i| {
+                                let item = filtered_recent[i];
+                                let ext = item
+                                    .path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("FILE")
+                                    .to_ascii_uppercase();
+                                CardMeta {
+                                    path: item.path.clone(),
+                                    title: item.name.clone(),
+                                    subtitle: item
+                                        .path
+                                        .parent()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Project")
+                                        .to_string(),
+                                    badge: ext,
+                                    removable: true,
+                                }
+                            }, &mut pending_actions);
+                        }
+                        ui.add_space(24.0);
+                    }
+
+                    // 2. Auto-scanned Recent Computer Folders section
+                    let show_folders_section = !matches!(state.active_tab, HomeTab::RecentProjects);
+                    if show_folders_section {
+                        let filtered_folders: Vec<&FolderImageEntry> = state
+                            .cached_folders
+                            .iter()
+                            .filter(|entry| match state.active_tab {
+                                HomeTab::Desktop => entry.folder_label == "Desktop",
+                                HomeTab::Downloads => entry.folder_label == "Downloads",
+                                HomeTab::Pictures => entry.folder_label == "Pictures",
+                                _ => true,
+                            })
+                            .filter(|entry| query.is_empty() || entry.name.to_ascii_lowercase().contains(&query))
+                            .collect();
+
+                        let heading = match state.active_tab {
+                            HomeTab::Desktop => "Desktop Images",
+                            HomeTab::Downloads => "Downloads Images",
+                            HomeTab::Pictures => "Pictures Folder",
+                            _ => "Recent Computer Folders (Desktop · Downloads · Pictures)",
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(heading).size(16.0).strong().color(t.text));
+                            ui.add_space(6.0);
+                            pill_badge(ui, &format!("{}", filtered_folders.len()), t.field, t.text_dim);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("↻ Refresh").size(12.0).color(t.text_dim)).frame(false))
+                                    .clicked()
+                                {
+                                    state.last_scan = None;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        if filtered_folders.is_empty() {
+                            empty_card(ui, &t, "No images found in this folder yet. Drop any PNG, JPG, PSD, or WebP here to open it.");
+                        } else {
+                            render_card_grid(ui, &ctx, &t, &thumbs, &source, filtered_folders.len(), |i| {
+                                let entry = filtered_folders[i];
+                                CardMeta {
+                                    path: entry.path.clone(),
+                                    title: entry.name.clone(),
+                                    subtitle: entry.folder_label.to_string(),
+                                    badge: entry.ext.clone(),
+                                    removable: false,
+                                }
+                            }, &mut pending_actions);
+                        }
+                    }
+
+                    ui.add_space(16.0);
+                });
+            });
+        });
+    });
+
+    ctx.data_mut(|d| d.insert_temp(home_state_id(), state));
+
+    if let Some(theme) = switch_theme {
+        app.set_theme(&ctx, theme);
+    }
+    if open_prefs {
+        crate::prefs_ui::open_preferences(app, "general");
+    }
+    if open_ai {
+        app.ui.nephclick_ai.open = true;
+    }
+    if open_palette {
+        app.ui.color_palette.open = true;
+    }
+
+    for action in pending_actions {
         if let StartAction::RevealRecent(path) = &action {
             reveal(app, path);
             continue;
@@ -54,6 +450,7 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
             crate::new_doc_ui::open(app);
         }
     }
+
     if !app.session.documents().is_empty()
         && !app.dialog_open()
         && !ctx.any_popup_open()
@@ -64,9 +461,173 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Shows a recent file selected in the system file manager; a failure goes to the status line, as the other open
-/// errors do. The start screen offers Show in Folder only where the platform can reveal a file.
-fn reveal(app: &mut NephpicApp, path: &std::path::Path) {
+struct CardMeta {
+    path: PathBuf,
+    title: String,
+    subtitle: String,
+    badge: String,
+    removable: bool,
+}
+
+fn render_card_grid(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    t: &crate::theme::Tokens,
+    thumbs: &craft::ui::primitives::Thumbnails<ThumbKey>,
+    source: &dyn craft::ui::primitives::ThumbSource<ThumbKey>,
+    count: usize,
+    meta_at: impl Fn(usize) -> CardMeta,
+    actions: &mut Vec<StartAction>,
+) {
+    let avail_w = ui.available_width().max(240.0);
+    let gap = 14.0;
+    let card_w = 204.0_f32;
+    let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+    let actual_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(170.0, 248.0);
+    let thumb_h = (actual_w * 0.64).round();
+    let card_h = thumb_h + 62.0;
+
+    let mut i = 0;
+    while i < count {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for _ in 0..cols {
+                if i >= count {
+                    break;
+                }
+                let meta = meta_at(i);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(actual_w, card_h), Sense::click());
+                let hovered = resp.hovered();
+                let stroke = if hovered { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.card_border) };
+
+                // Card container
+                ui.painter().rect(rect, CornerRadius::same(16), t.card, stroke, StrokeKind::Inside);
+
+                // Thumbnail area
+                let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(actual_w - 16.0, thumb_h - 8.0));
+                ui.painter().rect_filled(thumb_rect, CornerRadius::same(10), t.field);
+
+                let key = ThumbKey::Recent(meta.path.clone());
+                let req = ThumbRequest::for_cell(actual_w, ctx.pixels_per_point());
+                let tex = match thumbs.state(ctx, source, &key, &req, Priority::VISIBLE) {
+                    TextureState::Ready(tex) => Some(tex),
+                    TextureState::Loading { stand_in, .. } => stand_in,
+                    _ => None,
+                };
+                if let Some(tex) = tex {
+                    let w = tex.size.width.max(1) as f32;
+                    let h = tex.size.height.max(1) as f32;
+                    let scale = (thumb_rect.width() / w).min(thumb_rect.height() / h);
+                    let size = Vec2::new(w * scale, h * scale);
+                    let img_rect = Rect::from_center_size(thumb_rect.center(), size);
+                    ui.painter().image(tex.id, img_rect, tex.uv(), Color32::WHITE);
+                } else {
+                    ui.painter().text(
+                        thumb_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &meta.badge,
+                        FontId::proportional(13.0),
+                        t.text_faint,
+                    );
+                }
+
+                // Format pill badge top-right of thumbnail
+                let badge_galley = ui.painter().layout_no_wrap(meta.badge.clone(), FontId::proportional(10.0), Color32::WHITE);
+                let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
+                let badge_rect = Rect::from_min_size(
+                    egui::pos2(thumb_rect.right() - badge_size.x - 6.0, thumb_rect.top() + 6.0),
+                    badge_size,
+                );
+                ui.painter().rect_filled(badge_rect, CornerRadius::same(6), Color32::from_black_alpha(150));
+                ui.painter().galley(badge_rect.min + Vec2::new(5.0, 2.0), badge_galley, Color32::WHITE);
+
+                // Title & subtitle
+                let title_pos = egui::pos2(rect.left() + 12.0, thumb_rect.bottom() + 8.0);
+                let max_text_w = actual_w - 24.0;
+                let truncated = truncate_label(&meta.title, 24);
+                ui.painter().text(title_pos, egui::Align2::LEFT_TOP, truncated, FontId::proportional(13.0), t.text);
+                ui.painter().text(
+                    egui::pos2(rect.left() + 12.0, title_pos.y + 19.0),
+                    egui::Align2::LEFT_TOP,
+                    truncate_label(&meta.subtitle, (max_text_w / 7.0) as usize),
+                    FontId::proportional(11.5),
+                    t.text_dim,
+                );
+
+                if resp.clicked() {
+                    actions.push(StartAction::OpenRecent(meta.path.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Open").clicked() {
+                        actions.push(StartAction::OpenRecent(meta.path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Reveal in Finder").clicked() {
+                        actions.push(StartAction::RevealRecent(meta.path.clone()));
+                        ui.close();
+                    }
+                    if meta.removable && ui.button("Remove from Recent").clicked() {
+                        actions.push(StartAction::RemoveRecent(meta.path.clone()));
+                        ui.close();
+                    }
+                });
+
+                i += 1;
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
+fn rail_circle_btn(ui: &mut egui::Ui, glyph: &str, tooltip: &str, bg: Color32, fg: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let fill = if resp.hovered() && bg == Color32::TRANSPARENT {
+        crate::theme::Tokens::get(ui.ctx()).hover
+    } else {
+        bg
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().circle_filled(rect.center(), 18.0, fill);
+    }
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), fg);
+    resp.on_hover_text(tooltip).clicked()
+}
+
+fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).strong().color(fg));
+        });
+}
+
+fn empty_card(ui: &mut egui::Ui, t: &crate::theme::Tokens, message: &str) {
+    egui::Frame::NONE
+        .fill(t.card)
+        .stroke(Stroke::new(1.0, t.card_border))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::symmetric(20, 24))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(message).size(13.0).color(t.text_dim));
+        });
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(4);
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Shows a recent file selected in the system file manager.
+fn reveal(app: &mut NephpicApp, path: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Err(e) = craft::platform::open::reveal(path) {
         app.ui.status = e;
@@ -76,28 +637,7 @@ fn reveal(app: &mut NephpicApp, path: &std::path::Path) {
     let _ = (app, path);
 }
 
-/// The navigation of the Home rail: Home (the page shown, so selected), which leaves Home for the open documents, then
-/// Learn.
-fn links() -> [StartLink; 2] {
-    [
-        StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home").selected(true),
-        StartLink::url(tl!("Learn"), Some(IconId::new("sparkles")), crate::links::TUTORIALS),
-    ]
-}
-
-/// The community pages, at the bottom of the Home rail.
-fn footer_links() -> [StartLink; 3] {
-    [
-        StartLink::url(tl!("Website"), Some(IconId::new("link")), crate::links::APP_PAGE),
-        // A speech bubble and a chain link, as the rail showed before the framework move (#15449).
-        StartLink::url(tl!("Discord"), Some(IconId::new("note")), crate::links::DISCORD),
-        StartLink::url(tl!("GitHub"), Some(IconId::new("link_layers")), crate::links::GITHUB),
-    ]
-}
-
-/// Shows Home over the open documents, or leaves it for them: the rule of the options bar's Home button, the Home
-/// rail's Home link and `window.home`. With no document open it reveals Home over the empty workspace; the selected
-/// Home rail link stays on Home.
+/// Shows Home over the open documents, or leaves it for them.
 pub(crate) fn toggle_home(app: &mut NephpicApp) {
     let documents = app.session.documents().len();
     if documents == 0 {
@@ -109,8 +649,7 @@ pub(crate) fn toggle_home(app: &mut NephpicApp) {
     app.ui.chrome.home = if up { None } else { Some(documents) };
 }
 
-/// What owned Escape before or after the UI ran. Checking both prevents a closing popup or surrendering field from
-/// handing the same press to Home.
+/// What owned Escape before or after the UI ran.
 pub(crate) fn home_escape_blocked(app: &NephpicApp, ctx: &egui::Context) -> bool {
     app.dialog_open()
         || ctx.any_popup_open()

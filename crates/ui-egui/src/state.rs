@@ -234,6 +234,15 @@ pub struct UiState {
     /// Session-only Import Data Set settings and the current opening.
     #[serde(skip)]
     pub import_data_set_dialog: crate::import_data_set_dialog::State,
+    /// Split Before & After (Quick Compare) tool state.
+    #[serde(skip)]
+    pub split_compare: crate::split_compare::SplitCompareState,
+    /// Window > Color Palette generator state.
+    #[serde(skip)]
+    pub color_palette: crate::color_palette::ColorPaletteState,
+    /// Nephclick AI Agent & OpenRouter configuration state.
+    #[serde(skip)]
+    pub nephclick_ai: crate::nephclick_ai::NephclickAiState,
     /// The tools used so far, most recent first and each one once. The first tool of a shortcut
     /// group (the tools sharing a key, [`Tool::key`]) is the one its key brings back, and the first
     /// tool of a toolbar slot is the one the slot shows, as in Photoshop (#2608, #3569). One list
@@ -593,6 +602,9 @@ impl Default for UiState {
         Self {
             tool: Tool::Move,
             import_data_set_dialog: Default::default(),
+            split_compare: Default::default(),
+            color_palette: Default::default(),
+            nephclick_ai: Default::default(),
             group_tools: Vec::new(),
             spring: None,
             recent_files: Default::default(),

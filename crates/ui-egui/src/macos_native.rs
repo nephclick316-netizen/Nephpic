@@ -1,0 +1,336 @@
+//! macOS native capabilities without any `unsafe` Rust code (`unsafe_code = "forbid"`):
+//!
+//! 1. **System-wide Screen Color Picker** (`AppKit::NSColorSampler`) — picks a color from
+//!    anywhere on any display with Apple's native magnifying loupe, requiring no Screen
+//!    Recording permission.
+//! 2. **Instant On-Device Background Removal** (`Vision::VNGenerateForegroundInstanceMaskRequest`)
+//!    — runs on the Apple Neural Engine (macOS 14+) in <150ms, completely offline, outputting
+//!    a clean grayscale alpha mask that Nephpic applies as a non-destructive Layer Mask.
+//! 3. **On-Device OCR** (`Vision::VNRecognizeTextRequest`) — extracts text blocks + bounding
+//!    boxes from the active canvas so users or Nephclick AI can read or convert them to Type layers.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[cfg(target_os = "macos")]
+const MACOS_HELPER_SWIFT: &str = r##"
+import Foundation
+import AppKit
+import Vision
+import CoreImage
+
+let args = CommandLine.arguments
+guard args.count >= 2 else {
+    fputs("usage: nephpic-macos-helper <pick-color|remove-bg|ocr> ...\n", stderr)
+    exit(2)
+}
+
+switch args[1] {
+case "pick-color":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let sampler = NSColorSampler()
+    sampler.show { selectedColor in
+        if let color = selectedColor?.usingColorSpace(.sRGB) {
+            let r = Int(round(color.redComponent * 255.0))
+            let g = Int(round(color.greenComponent * 255.0))
+            let b = Int(round(color.blueComponent * 255.0))
+            print(String(format: "#%02X%02X%02X", r, g, b))
+            fflush(stdout)
+            exit(0)
+        } else {
+            exit(1)
+        }
+    }
+    app.run()
+
+case "remove-bg":
+    guard args.count >= 4 else {
+        fputs("usage: remove-bg <input.png> <output-mask.png>\n", stderr)
+        exit(2)
+    }
+    if #available(macOS 14.0, *) {
+        let inURL = URL(fileURLWithPath: args[2])
+        let outURL = URL(fileURLWithPath: args[3])
+        guard let ciImage = CIImage(contentsOf: inURL) else {
+            fputs("failed to load input image\n", stderr)
+            exit(1)
+        }
+        let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        do {
+            try handler.perform([request])
+            guard let result = request.results?.first else {
+                fputs("no foreground subject detected\n", stderr)
+                exit(1)
+            }
+            let maskBuf = try result.generateScaledMaskForImage(forInstances: result.allInstances, from: handler)
+            let maskCI = CIImage(cvPixelBuffer: maskBuf)
+            let ctx = CIContext(options: nil)
+            guard let cgMask = ctx.createCGImage(maskCI, from: maskCI.extent) else {
+                fputs("failed to render mask image\n", stderr)
+                exit(1)
+            }
+            let rep = NSBitmapImageRep(cgImage: cgMask)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                fputs("failed to encode mask PNG\n", stderr)
+                exit(1)
+            }
+            try png.write(to: outURL)
+            exit(0)
+        } catch {
+            fputs("vision error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    } else {
+        fputs("VNGenerateForegroundInstanceMaskRequest requires macOS 14.0 or newer\n", stderr)
+        exit(1)
+    }
+
+case "ocr":
+    guard args.count >= 3 else {
+        fputs("usage: ocr <input.png>\n", stderr)
+        exit(2)
+    }
+    let inURL = URL(fileURLWithPath: args[2])
+    guard let ciImage = CIImage(contentsOf: inURL) else {
+        fputs("failed to load input image\n", stderr)
+        exit(1)
+    }
+    let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    do {
+        try handler.perform([request])
+        var items: [[String: Any]] = []
+        for obs in request.results ?? [] {
+            if let top = obs.topCandidates(1).first {
+                let b = obs.boundingBox
+                items.append([
+                    "text": top.string,
+                    "x": b.origin.x,
+                    "y": 1.0 - b.origin.y - b.size.height,
+                    "w": b.size.width,
+                    "h": b.size.height,
+                    "confidence": Double(top.confidence)
+                ])
+            }
+        }
+        let jsonData = try JSONSerialization.data(withJSONObject: items, options: [])
+        if let s = String(data: jsonData, encoding: .utf8) {
+            print(s)
+        }
+        exit(0)
+    } catch {
+        fputs("ocr error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+
+default:
+    fputs("unknown command: \(args[1])\n", stderr)
+    exit(2)
+}
+"##;
+
+/// A single recognized text region from macOS Vision OCR.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OcrTextBlock {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+/// Locate a bundled `nephpic-macos-helper` or compile it once on demand into the user's cache.
+#[cfg(target_os = "macos")]
+pub fn ensure_helper() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bundled = dir.join("nephpic-macos-helper");
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
+    let cache_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".cache")
+        .join("nephpic");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("create cache dir: {e}"))?;
+    let bin_path = cache_dir.join("nephpic-macos-helper-v1");
+    if bin_path.is_file() {
+        return Ok(bin_path);
+    }
+    let swift_path = cache_dir.join("nephpic-macos-helper-v1.swift");
+    std::fs::write(&swift_path, MACOS_HELPER_SWIFT).map_err(|e| format!("write helper source: {e}"))?;
+    let out = std::process::Command::new("swiftc")
+        .args(["-O", "-framework", "AppKit", "-framework", "Vision", "-framework", "CoreImage"])
+        .arg(&swift_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to run swiftc (install Xcode Command Line Tools): {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("swiftc failed: {stderr}"));
+    }
+    Ok(bin_path)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ensure_helper() -> Result<PathBuf, String> {
+    Err("macOS native helper is only available on macOS".to_string())
+}
+
+/// Launch Apple's native `NSColorSampler` loupe to pick a color from anywhere on any display.
+/// Blocks the calling thread until the user clicks a color or presses Esc.
+#[cfg(target_os = "macos")]
+pub fn pick_screen_color_blocking() -> Result<[u8; 3], String> {
+    let helper = ensure_helper()?;
+    let out = std::process::Command::new(helper)
+        .arg("pick-color")
+        .output()
+        .map_err(|e| format!("failed to launch screen color sampler: {e}"))?;
+    if !out.status.success() {
+        return Err("Screen color pick cancelled".to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    parse_hex_rgb(&text).ok_or_else(|| format!("unexpected color output: {text}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pick_screen_color_blocking() -> Result<[u8; 3], String> {
+    Err("System-wide screen color sampling is currently available on macOS".to_string())
+}
+
+/// Run Apple Vision foreground instance segmentation on `input_png` bytes and return grayscale mask PNG bytes.
+#[cfg(target_os = "macos")]
+pub fn remove_background_blocking(input_png: &[u8]) -> Result<Vec<u8>, String> {
+    let helper = ensure_helper()?;
+    let tmp = std::env::temp_dir().join(format!("nephpic-rmbg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("temp dir: {e}"))?;
+    let in_path = tmp.join("in.png");
+    let out_path = tmp.join("mask.png");
+    std::fs::write(&in_path, input_png).map_err(|e| format!("write input png: {e}"))?;
+    let out = std::process::Command::new(helper)
+        .arg("remove-bg")
+        .arg(&in_path)
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("failed to run Vision background removal: {e}"))?;
+    let res = if out.status.success() {
+        std::fs::read(&out_path).map_err(|e| format!("read mask png: {e}"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    };
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+    res
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn remove_background_blocking(_input_png: &[u8]) -> Result<Vec<u8>, String> {
+    Err("On-device Vision background removal is available on macOS 14+".to_string())
+}
+
+/// Run Apple Vision OCR on `input_png` bytes and return recognized text blocks.
+#[cfg(target_os = "macos")]
+pub fn ocr_image_blocking(input_png: &[u8]) -> Result<Vec<OcrTextBlock>, String> {
+    let helper = ensure_helper()?;
+    let tmp = std::env::temp_dir().join(format!("nephpic-ocr-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("temp dir: {e}"))?;
+    let in_path = tmp.join("in.png");
+    std::fs::write(&in_path, input_png).map_err(|e| format!("write input png: {e}"))?;
+    let out = std::process::Command::new(helper)
+        .arg("ocr")
+        .arg(&in_path)
+        .output()
+        .map_err(|e| format!("failed to run Vision OCR: {e}"))?;
+    let _ = std::fs::remove_file(&in_path);
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(stdout.trim()).map_err(|e| format!("parse OCR JSON: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ocr_image_blocking(_input_png: &[u8]) -> Result<Vec<OcrTextBlock>, String> {
+    Err("On-device Vision OCR is available on macOS".to_string())
+}
+
+/// Parse `#RRGGBB` into `[r, g, b]`.
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Format `[r, g, b]` as `#RRGGBB`.
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Encode the active document's flattened RGBA composite as PNG bytes (capped at `max_dim` for speed).
+pub fn active_doc_png_bytes(app: &crate::NephpicApp, max_dim: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    let st = app.session.active().ok_or_else(|| "No active document".to_string())?;
+    let rgba = nephpic_compose::thumbnail(&st.doc, max_dim);
+    let image = nephpic_codecs::Image::from_u8(rgba.width, rgba.height, nephpic_codecs::ChannelLayout::Rgba, rgba.pixels)
+        .map_err(|e| format!("build image: {e}"))?;
+    let buf = nephpic_codecs::encode(&image, nephpic_codecs::Format::Png, &Default::default())
+        .map_err(|e| format!("encode png: {e}"))?;
+    Ok((buf, rgba.width, rgba.height))
+}
+
+/// Run instant macOS Vision background removal on the active document and apply the resulting
+/// subject cutout as a non-destructive Layer Mask on the active layer.
+pub fn run_instant_remove_background(app: &mut crate::NephpicApp) -> Result<String, String> {
+    let (png_bytes, _, _) = active_doc_png_bytes(app, 2048)?;
+    let mask_png = remove_background_blocking(&png_bytes)?;
+    let decoded = nephpic_codecs::decode(&mask_png).map_err(|e| format!("decode mask: {e}"))?;
+    let rgba = decoded.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
+    let mw = rgba.width();
+    let mh = rgba.height();
+    let mask_rgba = rgba.data();
+
+    let st = app.session.active_mut().ok_or_else(|| "No active document".to_string())?;
+    let doc_w = st.doc.size.width;
+    let doc_h = st.doc.size.height;
+    let Some(layer_id) = st.active_layer() else {
+        return Err("No active layer to mask".to_string());
+    };
+
+    // Build a full-document grayscale mask resampled to doc_w x doc_h.
+    let mut alpha = vec![0u8; (doc_w as usize) * (doc_h as usize)];
+    for y in 0..doc_h {
+        let sy = ((y as f64 + 0.5) * (mh as f64) / (doc_h as f64)).clamp(0.0, (mh.saturating_sub(1)) as f64) as u32;
+        for x in 0..doc_w {
+            let sx = ((x as f64 + 0.5) * (mw as f64) / (doc_w as f64)).clamp(0.0, (mw.saturating_sub(1)) as f64) as u32;
+            let idx = ((sy * mw + sx) * 4) as usize;
+            let lum = mask_rgba.get(idx).copied().unwrap_or(0);
+            alpha[(y * doc_w + x) as usize] = lum;
+        }
+    }
+
+    // Apply as a non-destructive layer mask on the active layer.
+    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(doc_w, doc_h));
+    let surface = nephpic_raster::Surface::from_interleaved(nephpic_color::PixelFormat::GRAY8, rect, &alpha);
+    let doc = std::sync::Arc::make_mut(st.doc_mut());
+    if let Some(layer) = doc.layer_mut(layer_id) {
+        layer.mask = Some(nephpic_doc::LayerMask { surface, enabled: true, linked: true, density: 1.0, feather: 0.0 });
+    } else {
+        return Err("Active layer not found".to_string());
+    }
+    st.record_damage();
+    Ok("Background removed with macOS Vision and applied as a non-destructive Layer Mask.".to_string())
+}

@@ -202,6 +202,26 @@ fn invoke_early_commands(app: &mut NephpicApp, ctx: &egui::Context, id: &str, pa
     if id == crate::panels::QUICK_MASK {
         return Some(crate::panels::run_quick_mask(app, params.clone()));
     }
+    if id == "edit.preferences.openrouter" {
+        app.ui.nephclick_ai.ensure_loaded();
+        app.ui.nephclick_ai.settings_open = true;
+        return Some(Ok(json!({ "open": true })));
+    }
+    if id == "view.splitBeforeAfter" {
+        crate::split_compare::toggle(app);
+        return Some(Ok(json!({ "active": app.ui.split_compare.active })));
+    }
+    if id == "window.nephclickAi" {
+        app.ui.nephclick_ai.open = !app.ui.nephclick_ai.open;
+        return Some(Ok(json!({ "open": app.ui.nephclick_ai.open })));
+    }
+    if id == "window.colorPalette" {
+        app.ui.color_palette.open = !app.ui.color_palette.open;
+        return Some(Ok(json!({ "open": app.ui.color_palette.open })));
+    }
+    if id == "layer.removeBackgroundVision" {
+        return Some(crate::macos_native::run_instant_remove_background(app).map(|msg| json!({ "message": msg })));
+    }
     if id == "help.checkForUpdates" {
         return Some(crate::updates_ui::check(app, ctx, params.clone()));
     }

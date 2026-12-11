@@ -26,6 +26,10 @@ macro_rules! tl {
 }
 mod brush_mode_menu;
 pub mod canvas;
+pub mod color_palette;
+pub mod macos_native;
+pub mod nephclick_ai;
+pub mod split_compare;
 mod channel_titles;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod control;

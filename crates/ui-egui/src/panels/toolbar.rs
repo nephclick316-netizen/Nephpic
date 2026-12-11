@@ -353,6 +353,21 @@ fn footer_now(app: &mut NephpicApp, ui: &mut egui::Ui, columns: usize, measuring
         color_chips(app, ui);
     }
     let modes = |ui: &mut egui::Ui, app: &mut NephpicApp| {
+        // Split Before and After icon: 3 slots up from the bottom (above Quick Mask, Screen Mode, and Add Image).
+        {
+            let active = app.ui.split_compare.active;
+            let t = crate::theme::Tokens::get(ui.ctx());
+            let bg = if active { t.accent } else { egui::Color32::TRANSPARENT };
+            let fg = if active { egui::Color32::WHITE } else { t.icon };
+            let btn = egui::Button::new(egui::RichText::new("◧").size(15.0).color(fg))
+                .fill(bg)
+                .stroke(if active { egui::Stroke::NONE } else { egui::Stroke::new(1.0, egui::Color32::TRANSPARENT) })
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(egui::Vec2::splat(26.0));
+            if ui.add(btn).on_hover_text("Split Before and After (View > Split Before and After)").clicked() {
+                crate::split_compare::toggle(app);
+            }
+        }
         if show_quick_mask {
             quick_mask_button(app, ui);
         }

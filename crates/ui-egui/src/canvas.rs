@@ -222,6 +222,13 @@ pub fn canvas_view(
     let flip = app.ui.view.flip_horizontal;
     let pass = document_display::CanvasPass { ctx: &ctx, host, doc: &doc, output, rect, ppp, flip, aspect };
     let shown = document_display::show(app, ui, &mut view, &pass);
+    if active && app.ui.split_compare.active {
+        let cv = view.canvas_view(rect, ppp, flip, aspect);
+        let tl = cv.to_screen(craft::behavior::kurbo::Point::new(0.0, 0.0));
+        let br = cv.to_screen(craft::behavior::kurbo::Point::new(f64::from(doc.size.width), f64::from(doc.size.height)));
+        let doc_screen_rect = Rect::from_two_pos(tl, br);
+        crate::split_compare::paint_overlay(app, ui, rect, doc_screen_rect);
+    }
     canvas_tool_menu::run(ui, app, &shown.output, &shown.response, shown.guides.as_ref(), shown.overlay_context);
     // A press on the canvas while a tool letter is held makes that tool temporary (#2672).
     if active && !app.dialog_open() && matches!(shown.output.press.phase, PressPhase::Down { .. }) {

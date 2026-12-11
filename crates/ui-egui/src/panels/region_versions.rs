@@ -69,7 +69,14 @@ fn options_bar_of(app: &NephpicApp, transform: Option<u64>) -> u64 {
     // A canvas gesture's start and end change what the bar enables (the symmetry menu's Transform entry), and ⇧ held
     // over the canvas the mode a marquee shows (#18124): a key held there is no input to the bar. The Selection
     // Brush's and the Brush's Enter ask the bar's Opacity field to take the keyboard (#20341, #17611).
-    let focus = (app.ui.focus_selection_brush_opacity, app.ui.focus_brush_opacity);
+    let focus = (
+        app.ui.focus_selection_brush_opacity,
+        app.ui.focus_brush_opacity,
+        app.ui.split_compare.active,
+        app.ui.split_compare.mode as u8,
+        app.ui.split_compare.single_show_before,
+        app.ui.split_compare.capture_generation,
+    );
     let gesture = (crate::canvas::tools::in_gesture(app), super::options_bar::selection::shift_adds(app), focus);
     let hidden = app.session.active().map(|st| (st.doc.id.0, app.ui.hidden_work_path.as_ref().map(|(id, _)| *id)));
     let paths = (app.ui.pen.as_ref().map(|p| p.draft.knots.len()), hidden);
