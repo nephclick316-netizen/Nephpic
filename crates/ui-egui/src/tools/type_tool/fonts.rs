@@ -129,7 +129,7 @@ pub(super) fn preview_line(chars: impl Iterator<Item = char>) -> Option<String> 
 }
 
 /// The scripts the font pickers' script row offers: Latin, the Indic scripts, then the East Asian ones and Thai.
-const PICKER_SCRIPTS: [FontScript; 13] = [
+pub(crate) const PICKER_SCRIPTS: [FontScript; 13] = [
     FontScript::Latin,
     FontScript::Devanagari,
     FontScript::Bengali,
@@ -155,9 +155,9 @@ pub(crate) struct FontSourceState {
     pub(crate) settings: FontPickerSettings,
     /// The settings as the pass began, to tell what the pass changed.
     before: FontPickerSettings,
-    filters: FontFilters,
-    preview_text: Option<String>,
-    served: Vec<String>,
+    pub(crate) filters: FontFilters,
+    pub(crate) preview_text: Option<String>,
+    pub(crate) served: Vec<String>,
 }
 
 /// The state for one pass's pickers: settings from the prefs and `UiState.recent_fonts`, the filters from

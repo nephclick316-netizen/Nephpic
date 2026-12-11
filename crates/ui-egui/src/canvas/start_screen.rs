@@ -207,8 +207,14 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
                                 pending_actions.push(StartAction::Open);
                             }
                             ui.add_space(5.0);
-                            if rail_circle_btn(ui, "✦", "Nephclick AI Agent", t.accent_soft, t.accent, compact) {
-                                open_ai = true;
+                            {
+                                let sz = if compact { 32.0 } else { 36.0 };
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(sz), Sense::click());
+                                let mark = if resp.hovered() { sz * 0.78 } else { sz * 0.72 };
+                                crate::nephclick_ai::paint_agent_icon(ui.painter(), rect.center(), mark, t.accent, false, 0.0);
+                                if resp.on_hover_text("Nephclick Agent").clicked() {
+                                    open_ai = true;
+                                }
                             }
                             ui.add_space(5.0);
                             if rail_circle_btn(ui, "⚙", "Preferences & OpenRouter AI Key", Color32::TRANSPARENT, t.icon, compact) {
@@ -300,7 +306,7 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
                             pending_actions.push(StartAction::Open);
                         }
 
-                        let ai_btn = egui::Button::new(RichText::new("✦ Nephclick AI").size(if compact { 12.5 } else { 13.5 }).strong().color(Color32::WHITE))
+                        let ai_btn = egui::Button::new(RichText::new("Nephclick Agent").size(if compact { 12.5 } else { 13.5 }).strong().color(Color32::WHITE))
                             .fill(t.accent)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(18))

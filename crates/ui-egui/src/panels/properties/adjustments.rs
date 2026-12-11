@@ -291,82 +291,71 @@ pub(crate) fn panel(app: &mut NephpicApp, ui: &mut egui::Ui) {
 
     let mut pending_cmd: Option<(&'static str, Value)> = None;
 
-    egui::ScrollArea::vertical().id_salt("adjustments_panel_scroll").show(ui, |ui| match tab {
+    egui::ScrollArea::vertical().id_salt("adjustments_panel_scroll").auto_shrink([false, false]).show(ui, |ui| match tab {
         AdjustTab::Presets => {
             let live = ensure_live_preset_thumbs(app, &ctx);
             for (ci, cat) in CATEGORIES.iter().enumerate() {
                 egui::CollapsingHeader::new(RichText::new(cat.name).size(12.5).strong().color(t.text))
+                    .id_salt(("adj_preset_cat", ci))
                     .default_open(ci < 2)
                     .show(ui, |ui| {
-                        let avail = ui.available_width().max(180.0);
-                        let gap = 6.0;
-                        let cell_w = ((avail - gap * 2.0) / 3.0).clamp(56.0, 96.0);
-                        let cell_h = (cell_w * 0.85).round();
-
-                        let mut i = 0;
-                        while i < cat.presets.len() {
+                        let (cols, cell_w) = grid_metrics(ui.available_width(), 84.0, 6.0);
+                        let cell_h = (cell_w * 0.78).round() + 18.0;
+                        for row in cat.presets.chunks(cols) {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for _ in 0..3 {
-                                    if i >= cat.presets.len() {
-                                        break;
-                                    }
-                                    let preset = &cat.presets[i];
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for preset in row {
                                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
-                                    ui.painter().rect_filled(rect, CornerRadius::same(8), t.field);
+                                    let img_rect = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 18.0));
+                                    ui.painter().rect_filled(img_rect, CornerRadius::same(8), t.field);
                                     if let Some(tex) = live.as_ref().and_then(|c| c.textures.get(preset.id)) {
-                                        ui.painter().image(
-                                            tex.id(),
-                                            rect,
-                                            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        );
+                                        // Centre-crop the thumbnail to the cell so nothing is stretched.
+                                        let uv = cover_uv(tex.size_vec2(), img_rect.size());
+                                        ui.painter().with_clip_rect(img_rect).image(tex.id(), img_rect, uv, Color32::WHITE);
                                     }
-                                    // Subtle caption bar at bottom of live thumbnail
-                                    let cap_rect = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 16.0), rect.max);
-                                    ui.painter().rect_filled(cap_rect, CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, Color32::from_black_alpha(150));
-                                    ui.painter().text(cap_rect.center(), egui::Align2::CENTER_CENTER, preset.name, FontId::proportional(9.5), Color32::WHITE);
-                                    let stroke = if resp.hovered() { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.card_border) };
-                                    ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
-
-                                    if resp.on_hover_text(format!("Apply {} preset", preset.name)).clicked() {
+                                    let selected_look = resp.hovered() || resp.has_focus();
+                                    let stroke = if selected_look { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.card_border) };
+                                    ui.painter().rect_stroke(img_rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+                                    let cap = Rect::from_min_max(egui::pos2(rect.left(), img_rect.bottom()), rect.max);
+                                    let galley = elided(ui, preset.name, 10.5, if selected_look { t.text } else { t.text_dim }, cap.width() - 4.0);
+                                    ui.painter().galley(egui::pos2(cap.center().x - galley.size().x * 0.5, cap.top() + 3.0), galley, t.text);
+                                    if resp.on_hover_text(format!("Add “{}” as an adjustment layer", preset.name)).clicked() {
                                         pending_cmd = Some((preset.cmd, (preset.params)()));
                                     }
-                                    i += 1;
                                 }
                             });
-                            ui.add_space(gap);
+                            ui.add_space(6.0);
                         }
                     });
             }
         }
         AdjustTab::Single => {
-            let avail = ui.available_width().max(180.0);
-            let gap = 6.0;
-            let cell_w = ((avail - gap * 2.0) / 3.0).clamp(58.0, 96.0);
-            let cell_h = 58.0;
-            let mut i = 0;
-            while i < SINGLE_ADJUSTMENTS.len() {
+            let (cols, cell_w) = grid_metrics(ui.available_width(), 78.0, 6.0);
+            let cell_h = 64.0;
+            for row in SINGLE_ADJUSTMENTS.chunks(cols) {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for _ in 0..3 {
-                        if i >= SINGLE_ADJUSTMENTS.len() {
-                            break;
-                        }
-                        let (icon, label, key) = SINGLE_ADJUSTMENTS[i];
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for &(icon, label, key) in row {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
-                        let bg = if resp.hovered() { t.hover } else { t.field };
-                        let stroke = if resp.hovered() { Stroke::new(1.2, t.accent) } else { Stroke::new(1.0, t.card_border) };
-                        ui.painter().rect(rect, CornerRadius::same(8), bg, stroke, StrokeKind::Inside);
-                        ui.painter().text(egui::pos2(rect.center().x, rect.top() + 18.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(16.0), t.icon);
-                        ui.painter().text(egui::pos2(rect.center().x, rect.top() + 40.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(10.0), t.text);
-                        if resp.clicked() {
+                        let hot = resp.hovered() || resp.has_focus();
+                        let bg = if hot { t.hover } else { t.field };
+                        let stroke = if hot { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.card_border) };
+                        ui.painter().rect(rect, CornerRadius::same(10), bg, stroke, StrokeKind::Inside);
+                        ui.painter().text(egui::pos2(rect.center().x, rect.top() + 18.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), if hot { t.accent } else { t.icon });
+                        let text = label.replace('\n', " ");
+                        let job = egui::text::LayoutJob {
+                            wrap: egui::text::TextWrapping { max_width: cell_w - 8.0, max_rows: 2, break_anywhere: false, overflow_character: Some('…') },
+                            halign: egui::Align::Center,
+                            ..egui::text::LayoutJob::simple(text.clone(), FontId::proportional(10.5), t.text, cell_w - 8.0)
+                        };
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        ui.painter().galley(egui::pos2(rect.center().x, rect.top() + 32.0), galley, t.text);
+                        if resp.on_hover_text(format!("Add a {text} adjustment layer")).clicked() {
                             pending_cmd = Some(("single", json!(key)));
                         }
-                        i += 1;
                     }
                 });
-                ui.add_space(gap);
+                ui.add_space(6.0);
             }
         }
     });
@@ -374,12 +363,50 @@ pub(crate) fn panel(app: &mut NephpicApp, ui: &mut egui::Ui) {
     ctx.data_mut(|d| d.insert_temp(tab_state_id(), tab));
 
     if let Some((cmd, params)) = pending_cmd {
-        if cmd == "single" {
-            if let Some(key) = params.as_str() {
-                let _ = app.run(&format!("layer.newAdjustmentLayer.{key}"), json!({}));
+        let result = if cmd == "single" {
+            match params.as_str() {
+                Some(key) => app.run(&format!("layer.newAdjustmentLayer.{key}"), json!({})),
+                None => Ok(Value::Null),
             }
         } else {
-            let _ = app.run(cmd, params);
+            // A preset whose look the command can't take still adds its layer with the defaults.
+            app.run(cmd, params).or_else(|_| app.run(cmd, json!({})))
+        };
+        if let Err(e) = result {
+            app.ui.status = e;
+            app.ui.status_error = true;
         }
     }
+}
+
+/// Columns and cell width for a grid that fills `avail`: as many columns of at least `min_cell` as fit, at least two.
+fn grid_metrics(avail: f32, min_cell: f32, gap: f32) -> (usize, f32) {
+    let avail = avail.max(min_cell * 2.0 + gap);
+    let cols = (((avail + gap) / (min_cell + gap)).floor() as usize).clamp(2, 6);
+    let cell = ((avail - gap * (cols - 1) as f32) / cols as f32).floor();
+    (cols, cell)
+}
+
+/// The UV rectangle that fills `dst` with an image of size `src` without stretching it (centre crop).
+fn cover_uv(src: Vec2, dst: Vec2) -> Rect {
+    if src.x <= 0.0 || src.y <= 0.0 || dst.x <= 0.0 || dst.y <= 0.0 {
+        return Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    }
+    let (sa, da) = (src.x / src.y, dst.x / dst.y);
+    if sa > da {
+        let w = da / sa;
+        Rect::from_min_max(egui::pos2((1.0 - w) * 0.5, 0.0), egui::pos2((1.0 + w) * 0.5, 1.0))
+    } else {
+        let h = sa / da;
+        Rect::from_min_max(egui::pos2(0.0, (1.0 - h) * 0.5), egui::pos2(1.0, (1.0 + h) * 0.5))
+    }
+}
+
+/// One line of text, cut with an ellipsis to `max_w`.
+fn elided(ui: &egui::Ui, text: &str, size: f32, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping { max_width: max_w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') },
+        ..egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color)
+    };
+    ui.fonts_mut(|f| f.layout_job(job))
 }

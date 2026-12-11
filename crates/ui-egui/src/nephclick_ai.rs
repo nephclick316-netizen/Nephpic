@@ -10,11 +10,14 @@ use std::sync::{Arc, Mutex, mpsc};
 
 static CONFIG_REVISION: AtomicU64 = AtomicU64::new(1);
 
-use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Rect, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::NephpicApp;
+
+/// How the agent works: it acts through tools instead of explaining.
+const SYSTEM_PROMPT: &str = "You are Nephclick, an action-taking creative agent built into Nephpic, a native image editor. You act directly in the app through tools; you never just describe steps the user could take. Workflow: (1) call get_document_info to see the document and layers; (2) find exact command ids with search_commands (it also returns each command's parameters) and run them with run_command; (3) for higher-level jobs use the dedicated tools: create_text_layer, create_shape, vectorize_image, make_design_editable (rebuild a poster or flat design as editable layers), remove_background_macos, ocr_extract_text_macos, generate_and_apply_palette. When recreating a design from the canvas image, prefer make_design_editable first, then refine fonts, colours and layout with run_command (type.setStyle, layer.setProps, shape.edit). Every step is undoable. Work in small verified steps, check results, fix failures, and finish with a one- or two-sentence summary of what changed.";
 
 pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4";
 
@@ -504,202 +507,338 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
     let mut open = app.ui.nephclick_ai.open;
     let mut submit_prompt: Option<String> = None;
     let mut trigger_undo = false;
-    let mut trigger_rmbg = false;
+    let mut quick: Option<QuickAction> = None;
 
     let screen = ctx.content_rect().size();
-    let win_w = 390.0_f32.min((screen.x - 40.0).max(300.0));
-    let win_h = 560.0_f32.min((screen.y - 80.0).max(380.0));
-    egui::Window::new("✦ Nephclick AI Agent")
+    let win_w = 400.0_f32.min((screen.x - 40.0).max(320.0));
+    let win_h = 600.0_f32.min((screen.y - 80.0).max(420.0));
+    egui::Window::new("Nephclick Agent")
         .id(egui::Id::unique("nephclick_ai_agent_window"))
-        .open(&mut open)
+        .title_bar(false)
         .movable(true)
         .resizable(true)
         .default_size(Vec2::new(win_w, win_h))
+        .min_size(Vec2::new(320.0, 380.0))
         .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(380.0)))
-        .resizable(true)
         .frame(
             egui::Frame::NONE
                 .fill(t.card)
                 .stroke(Stroke::new(1.0, t.card_border))
                 .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::same(14)),
+                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(60) })
+                .inner_margin(egui::Margin::same(0)),
         )
         .show(ctx, |ui| {
-            // Top bar: API status + Model Switcher + Settings + Quick Remove BG + Undo
-            ui.horizontal_wrapped(|ui| {
-                let has_key = !app.ui.nephclick_ai.config.api_key.trim().is_empty();
-                let badge_text = if has_key { "● Ready" } else { "○ Set Key" };
-                let badge_col = if has_key { Color32::from_rgb(34, 154, 78) } else { t.accent_text };
-                if ui.add(egui::Button::new(RichText::new(badge_text).size(11.5).strong().color(badge_col)).frame(false)).clicked() {
-                    crate::prefs_ui::open_preferences(app, "integrations");
-                }
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let busy = app.ui.nephclick_ai.busy;
 
-                // Quick Model Switcher right inside the AI panel
-                let short_model = app
-                    .ui
-                    .nephclick_ai
-                    .config
-                    .model
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&app.ui.nephclick_ai.config.model)
-                    .to_string();
-                let mut changed_model = false;
-                egui::ComboBox::from_id_salt("nephclick_ai_quick_model")
-                    .selected_text(RichText::new(short_model).size(11.0))
-                    .width(125.0)
-                    .show_ui(ui, |ui| {
-                        for (label, id) in PRESET_MODELS {
-                            if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, *label).clicked() {
-                                app.ui.nephclick_ai.config.model = (*id).to_string();
-                                changed_model = true;
-                            }
-                        }
-                        for id in app.ui.nephclick_ai.fetched_models.iter().take(40) {
-                            if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, id).clicked() {
-                                app.ui.nephclick_ai.config.model = id.clone();
-                                changed_model = true;
-                            }
+            // ── Header: icon, title + status, model, undo, settings, close ─────────────────────────
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                    paint_agent_icon(ui.painter(), icon_rect.center(), 30.0, t.accent, busy, ui.input(|i| i.time));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("Nephclick Agent").size(14.0).strong().color(t.text));
+                        let has_key = !app.ui.nephclick_ai.config.api_key.trim().is_empty();
+                        let (dot, txt) = if busy {
+                            (t.accent, "Working…")
+                        } else if has_key {
+                            (Color32::from_rgb(34, 154, 78), "Ready")
+                        } else {
+                            (t.danger, "Add an API key")
+                        };
+                        let r = ui.horizontal(|ui| {
+                            let (d, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(d.center(), 3.5, dot);
+                            ui.label(RichText::new(txt).size(11.0).color(t.text_dim));
+                        });
+                        if !has_key && r.response.interact(egui::Sense::click()).clicked() {
+                            crate::prefs_ui::open_preferences(app, "integrations");
                         }
                     });
-                if changed_model {
-                    let _ = save_config(&app.ui.nephclick_ai.config);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("⚙").size(12.0).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).on_hover_text("OpenRouter AI Settings").clicked() {
-                        crate::prefs_ui::open_preferences(app, "integrations");
-                    }
-                    if ui.add(egui::Button::new(RichText::new("↶").size(12.0).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).on_hover_text("Undo last step").clicked() {
-                        trigger_undo = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(RichText::new("✂ BG").size(11.0).color(t.accent_text)).fill(t.accent_soft).corner_radius(CornerRadius::same(8)))
-                        .on_hover_text("Instant on-device macOS Vision background removal")
-                        .clicked()
-                    {
-                        trigger_rmbg = true;
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-
-            // Quick prompt preset pills
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                let presets = app.ui.nephclick_ai.presets.clone();
-                for preset in presets {
-                    let btn = egui::Button::new(RichText::new(&preset.name).size(11.0).color(t.text_dim))
-                        .fill(t.field)
-                        .stroke(Stroke::new(1.0, t.card_border))
-                        .corner_radius(CornerRadius::same(10));
-                    if ui.add_enabled(!app.ui.nephclick_ai.busy, btn).clicked() {
-                        submit_prompt = Some(preset.prompt);
-                    }
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // Conversation + live action log
-            let chat_height = (ui.available_height() - 108.0).max(160.0);
-            egui::ScrollArea::vertical()
-                .max_height(chat_height)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for entry in &app.ui.nephclick_ai.chat {
-                        let is_user = entry.role == "user";
-                        let bg = if is_user { t.primary_bg } else { t.field };
-                        let fg = if is_user { t.primary_text } else { t.text };
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(&entry.text).size(12.5).color(fg));
-                                if !entry.actions.is_empty() {
-                                    ui.add_space(6.0);
-                                    for act in &entry.actions {
-                                        let mark = if act.ok { "✓" } else { "✗" };
-                                        let col = if act.ok { Color32::from_rgb(34, 154, 78) } else { t.danger };
-                                        ui.label(
-                                            RichText::new(format!("{mark} {} — {}", act.tool_name, act.summary))
-                                                .size(11.0)
-                                                .color(col),
-                                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if header_icon_btn(ui, &t, "✕", "Close").clicked() {
+                            open = false;
+                        }
+                        if header_icon_btn(ui, &t, "⚙", "AI settings (provider, key, model)").clicked() {
+                            crate::prefs_ui::open_preferences(app, "integrations");
+                        }
+                        if header_icon_btn(ui, &t, "↶", "Undo the agent's last step").clicked() {
+                            trigger_undo = true;
+                        }
+                        let short_model = app.ui.nephclick_ai.config.model.rsplit('/').next().unwrap_or(&app.ui.nephclick_ai.config.model).to_string();
+                        let mut changed_model = false;
+                        egui::ComboBox::from_id_salt("nephclick_ai_quick_model")
+                            .selected_text(RichText::new(short_model).size(11.0).color(t.text_dim))
+                            .width(118.0)
+                            .show_ui(ui, |ui| {
+                                for (label, id) in PRESET_MODELS {
+                                    if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, *label).clicked() {
+                                        app.ui.nephclick_ai.config.model = (*id).to_string();
+                                        changed_model = true;
                                     }
                                 }
-                            });
-                        ui.add_space(6.0);
+                                for id in app.ui.nephclick_ai.fetched_models.iter().take(40) {
+                                    if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, id).clicked() {
+                                        app.ui.nephclick_ai.config.model = id.clone();
+                                        changed_model = true;
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Model");
+                        if changed_model {
+                            let _ = save_config(&app.ui.nephclick_ai.config);
+                        }
+                    });
+                });
+            });
+            ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom(), Stroke::new(1.0, t.card_border));
+
+            // ── Quick actions: one-click, on-device where possible ──────────────────────────────────
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 4 }).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (label, tip, action) in [
+                        ("Remove BG", "Cut out the subject with on-device Vision (layer mask)", QuickAction::RemoveBg),
+                        ("Make Editable", "Rebuild a poster or design as editable text and artwork layers", QuickAction::MakeEditable),
+                        ("Vectorize", "Trace the image into editable vector shape layers", QuickAction::Vectorize),
+                        ("Extract Text", "Read the text in the image (OCR)", QuickAction::Ocr),
+                    ] {
+                        if ui.add_enabled(!busy, chip(&t, label, true)).on_hover_text(tip).clicked() {
+                            quick = Some(action);
+                        }
+                    }
+                    let presets = app.ui.nephclick_ai.presets.clone();
+                    for preset in presets {
+                        if ui.add_enabled(!busy, chip(&t, &preset.name, false)).on_hover_text(&preset.prompt).clicked() {
+                            submit_prompt = Some(preset.prompt);
+                        }
                     }
                 });
-
-            ui.add_space(8.0);
-            if !app.ui.nephclick_ai.status.is_empty() {
-                ui.label(RichText::new(&app.ui.nephclick_ai.status).size(11.0).color(t.accent_text));
-            }
-
-            // Prompt composer
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut app.ui.nephclick_ai.config.include_canvas_vision, "Vision");
-                if ui
-                    .add(egui::Button::new(RichText::new("Clear Chat").size(11.0).color(t.text_dim)).frame(false))
-                    .clicked()
-                {
-                    app.ui.nephclick_ai.chat.truncate(1);
-                    app.ui.nephclick_ai.api_messages.clear();
-                    app.ui.nephclick_ai.status.clear();
-                }
             });
 
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 82.0).max(140.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.ui.nephclick_ai.prompt_input)
-                        .hint_text("Tell Nephclick AI what to do in the app…")
-                        .desired_width(input_w),
-                );
-                let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let send_btn = egui::Button::new(RichText::new(if app.ui.nephclick_ai.busy { "…" } else { "Run ✦" }).size(12.5).strong().color(Color32::WHITE))
-                    .fill(t.accent)
-                    .corner_radius(CornerRadius::same(12))
-                    .min_size(Vec2::new(72.0, 30.0));
-                if (ui.add_enabled(!app.ui.nephclick_ai.busy, send_btn).clicked() || (enter_pressed && !app.ui.nephclick_ai.busy))
-                    && !app.ui.nephclick_ai.prompt_input.trim().is_empty()
-                {
-                    submit_prompt = Some(std::mem::take(&mut app.ui.nephclick_ai.prompt_input));
+            // ── Conversation ────────────────────────────────────────────────────────────────────────
+            let composer_h = 112.0;
+            let chat_h = (ui.available_height() - composer_h).max(120.0);
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("nephclick_chat").max_height(chat_h).min_scrolled_height(chat_h).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    let full = ui.available_width();
+                    for entry in &app.ui.nephclick_ai.chat {
+                        let is_user = entry.role == "user";
+                        let layout = if is_user { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+                        ui.with_layout(layout, |ui| {
+                            if !is_user {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                                paint_agent_icon(ui.painter(), r.center(), 20.0, t.accent, false, 0.0);
+                            }
+                            let max_w = (full * 0.82).max(160.0);
+                            egui::Frame::NONE
+                                .fill(if is_user { t.primary_bg } else { t.field })
+                                .corner_radius(if is_user { CornerRadius { nw: 14, ne: 4, sw: 14, se: 14 } } else { CornerRadius { nw: 4, ne: 14, sw: 14, se: 14 } })
+                                .inner_margin(egui::Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(max_w);
+                                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&entry.text).size(12.5).color(if is_user { t.primary_text } else { t.text })).wrap());
+                                        if !entry.actions.is_empty() {
+                                            ui.add_space(4.0);
+                                            for act in &entry.actions {
+                                                let (mark, col) = if act.ok { ("✓", Color32::from_rgb(34, 154, 78)) } else { ("✗", t.danger) };
+                                                ui.add(egui::Label::new(RichText::new(format!("{mark} {}", act.summary)).size(11.0).color(col)).wrap())
+                                                    .on_hover_text(&act.tool_name);
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(RichText::new(&app.ui.nephclick_ai.status).size(11.5).color(t.text_dim));
+                        });
+                    }
+                });
+            });
+
+            // ── Composer: multi-line prompt, Enter sends, Shift+Enter adds a line ───────────────────
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 12 }).show(ui, |ui| {
+                if !busy && !app.ui.nephclick_ai.status.is_empty() {
+                    ui.label(RichText::new(&app.ui.nephclick_ai.status).size(11.0).color(t.text_dim));
                 }
+                let input_id = egui::Id::unique("nephclick_ai_prompt_input");
+                let focused = ui.memory(|m| m.has_focus(input_id));
+                let enter_send = focused && !busy && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let border = if focused { t.accent } else { t.card_border };
+                egui::Frame::NONE
+                    .fill(t.field)
+                    .stroke(Stroke::new(if focused { 1.5 } else { 1.0 }, border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin { left: 10, right: 8, top: 8, bottom: 6 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut app.ui.nephclick_ai.prompt_input)
+                                .id(input_id)
+                                .hint_text("Ask the agent to edit, design or automate… (Enter to send, ⇧Enter for a new line)")
+                                .frame(egui::Frame::NONE)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::FontId::proportional(13.0))
+                                .lock_focus(false),
+                        );
+                        ui.horizontal(|ui| {
+                            let vision = app.ui.nephclick_ai.config.include_canvas_vision;
+                            if ui
+                                .add(chip(&t, if vision { "◉ Sees canvas" } else { "○ Canvas hidden" }, vision))
+                                .on_hover_text("Send a snapshot of the canvas with your message (needs a vision model)")
+                                .clicked()
+                            {
+                                app.ui.nephclick_ai.config.include_canvas_vision = !vision;
+                                let _ = save_config(&app.ui.nephclick_ai.config);
+                            }
+                            if ui.add(chip(&t, "Clear", false)).on_hover_text("Start a new conversation").clicked() {
+                                app.ui.nephclick_ai.chat.truncate(1);
+                                app.ui.nephclick_ai.api_messages.clear();
+                                app.ui.nephclick_ai.status.clear();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_send = !busy && !app.ui.nephclick_ai.prompt_input.trim().is_empty();
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+                                let fill = if can_send { t.accent } else { t.card_border };
+                                ui.painter().circle_filled(r.center(), 15.0, if resp.hovered() && can_send { fill.gamma_multiply(0.85) } else { fill });
+                                if busy {
+                                    ui.painter().rect_filled(Rect::from_center_size(r.center(), Vec2::splat(9.0)), CornerRadius::same(2), Color32::WHITE);
+                                } else {
+                                    let c = r.center();
+                                    let st = Stroke::new(2.2, Color32::WHITE);
+                                    ui.painter().line_segment([c + Vec2::new(0.0, 6.0), c + Vec2::new(0.0, -6.0)], st);
+                                    ui.painter().line_segment([c + Vec2::new(-5.0, -1.0), c + Vec2::new(0.0, -6.0)], st);
+                                    ui.painter().line_segment([c + Vec2::new(5.0, -1.0), c + Vec2::new(0.0, -6.0)], st);
+                                }
+                                let resp = resp.on_hover_text(if busy { "Working…" } else { "Send (Enter)" });
+                                if (resp.clicked() || enter_send) && can_send {
+                                    submit_prompt = Some(std::mem::take(&mut app.ui.nephclick_ai.prompt_input).trim().to_string());
+                                }
+                            });
+                        });
+                    });
             });
         });
 
     app.ui.nephclick_ai.open = open;
 
     if trigger_undo {
-        let _ = app.run("edit.undo", json!({}));
-        app.ui.nephclick_ai.status = "Undid last step.".to_string();
+        let msg = match app.run("edit.undo", json!({})) {
+            Ok(_) => "Undid the last step.".to_string(),
+            Err(e) => format!("Couldn't undo: {e}"),
+        };
+        app.ui.nephclick_ai.status = msg;
     }
 
-    if trigger_rmbg {
-        match crate::macos_native::run_instant_remove_background(app) {
-            Ok(msg) => {
-                app.ui.nephclick_ai.chat.push(AiChatEntry {
-                    role: "assistant".to_string(),
-                    text: msg,
-                    actions: vec![AiActionStep { tool_name: "remove_background_macos".to_string(), summary: "Applied Vision subject mask".to_string(), ok: true }],
-                });
-            }
-            Err(e) => {
-                app.ui.nephclick_ai.status = format!("Remove BG error: {e}");
-            }
-        }
+    if let Some(action) = quick {
+        run_quick_action(app, action);
     }
 
     if let Some(prompt) = submit_prompt {
         start_agent_turn(app, ctx, prompt);
+    }
+}
+
+/// The one-click actions of the agent window and the contextual bar. They run on the device, with no model call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickAction {
+    RemoveBg,
+    MakeEditable,
+    Vectorize,
+    Ocr,
+}
+
+fn run_quick_action(app: &mut NephpicApp, action: QuickAction) {
+    let (tool, res) = match action {
+        QuickAction::RemoveBg => ("remove_background", crate::macos_native::run_instant_remove_background(app)),
+        QuickAction::MakeEditable => ("make_design_editable", crate::ai_design::make_editable(app, false)),
+        QuickAction::Vectorize => (
+            "vectorize_image",
+            crate::ai_design::vectorize(app, 10, 0.6).map(|r| format!("Vectorized the image into {} colour shape layers ({} outlines).", r.layers, r.paths)),
+        ),
+        QuickAction::Ocr => (
+            "extract_text",
+            crate::macos_native::active_doc_png_bytes(app, 2048).and_then(|(png, _, _)| crate::macos_native::ocr_image_blocking(&png)).map(|blocks| {
+                if blocks.is_empty() {
+                    "No text found.".to_string()
+                } else {
+                    blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n")
+                }
+            }),
+        ),
+    };
+    let (ok, text) = match res {
+        Ok(m) => (true, m),
+        Err(e) => (false, e),
+    };
+    app.ui.nephclick_ai.open = true;
+    app.ui.nephclick_ai.chat.push(AiChatEntry {
+        role: "assistant".to_string(),
+        text: if ok { text.clone() } else { format!("That didn't work: {text}") },
+        actions: vec![AiActionStep { tool_name: tool.to_string(), summary: if ok { "Done".to_string() } else { "Failed".to_string() }, ok }],
+    });
+    if !ok {
+        app.ui.status = text;
+        app.ui.status_error = true;
+    }
+}
+
+fn chip(t: &crate::theme::Tokens, label: &str, strong: bool) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.to_string()).size(11.0).color(if strong { t.accent_text } else { t.text_dim }))
+        .fill(if strong { t.accent_soft } else { t.field })
+        .stroke(Stroke::new(1.0, if strong { Color32::TRANSPARENT } else { t.card_border }))
+        .corner_radius(CornerRadius::same(11))
+        .min_size(Vec2::new(0.0, 24.0))
+}
+
+fn header_icon_btn(ui: &mut egui::Ui, t: &crate::theme::Tokens, glyph: &str, tip: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(glyph).size(13.0).color(t.text_dim)).fill(Color32::TRANSPARENT).corner_radius(CornerRadius::same(8)).min_size(Vec2::splat(26.0)))
+        .on_hover_text(tip)
+}
+
+/// The Nephclick Agent mark: a rounded-hexagon "lens" holding an orbiting node graph with a bright core, the
+/// agent's tools connected around its intelligence. Animates its orbit while `busy`.
+pub fn paint_agent_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, accent: Color32, busy: bool, time: f64) {
+    let r = size * 0.5;
+    // Rounded hexagon body.
+    let hex: Vec<egui::Pos2> = (0..6)
+        .map(|i| {
+            let a = std::f32::consts::FRAC_PI_3 * i as f32 + std::f32::consts::FRAC_PI_6;
+            center + Vec2::new(a.cos(), a.sin()) * r * 0.96
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(hex.clone(), accent, Stroke::NONE));
+    let mut ring = hex;
+    ring.push(ring[0]);
+    painter.add(egui::Shape::line(ring, Stroke::new((size * 0.05).max(1.0), Color32::from_white_alpha(70))));
+    // Orbit of three nodes linked to the core.
+    let spin = if busy { (time as f32) * 2.4 } else { 0.35 };
+    let orbit = r * 0.52;
+    let nodes: Vec<egui::Pos2> = (0..3)
+        .map(|i| {
+            let a = spin + std::f32::consts::TAU / 3.0 * i as f32;
+            center + Vec2::new(a.cos(), a.sin()) * orbit
+        })
+        .collect();
+    let link = Stroke::new((size * 0.055).max(1.0), Color32::from_white_alpha(170));
+    for (i, n) in nodes.iter().enumerate() {
+        painter.line_segment([center, *n], link);
+        painter.line_segment([*n, nodes[(i + 1) % 3]], Stroke::new((size * 0.04).max(0.8), Color32::from_white_alpha(90)));
+        painter.circle_filled(*n, (size * 0.085).max(1.4), Color32::WHITE);
+    }
+    painter.circle_filled(center, (size * 0.15).max(2.0), Color32::WHITE);
+    painter.circle_filled(center, (size * 0.075).max(1.0), accent);
+    if busy {
+        painter.ctx().request_repaint();
     }
 }
 
@@ -716,7 +855,7 @@ fn start_agent_turn(app: &mut NephpicApp, ctx: &egui::Context, prompt: String) {
     if app.ui.nephclick_ai.api_messages.is_empty() {
         app.ui.nephclick_ai.api_messages.push(json!({
             "role": "system",
-            "content": "You are Nephclick AI, an action-taking creative agent embedded directly inside Nephpic (a native image editor). You MUST use your tools to inspect the document and execute edits directly in the app instead of only giving instructions. Use `search_commands` to discover exact command IDs (e.g. filters, adjustments, layers, text, shapes, selections, transforms, export) and `run_command` to execute them. For removing backgrounds on macOS, call `remove_background_macos`. For reading text from an image, call `ocr_extract_text_macos`. Always be concise and report what you actually changed."
+            "content": SYSTEM_PROMPT
         }));
     }
 
@@ -876,9 +1015,17 @@ fn execute_agent_tool(app: &mut NephpicApp, name: &str, args: &Value) -> (bool, 
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             let matches: Vec<Value> = nephpic_engine::commands::command_specs()
                 .iter()
-                .filter(|c| query.is_empty() || c.id.to_ascii_lowercase().contains(&query) || c.label.to_ascii_lowercase().contains(&query))
-                .take(40)
-                .map(|c| json!({ "id": c.id, "label": c.label }))
+                .filter(|c| {
+                    query.is_empty()
+                        || query.split_whitespace().all(|w| {
+                            c.id.to_ascii_lowercase().contains(w) || c.label.to_ascii_lowercase().contains(w) || c.menu.iter().any(|m| m.to_ascii_lowercase().contains(w))
+                        })
+                })
+                .take(30)
+                .map(|c| {
+                    let params: String = c.params.chars().take(600).collect();
+                    json!({ "id": c.id, "label": c.label, "menu": c.menu.join(" > "), "params": params })
+                })
                 .collect();
             let count = matches.len();
             (true, Value::Array(matches).to_string(), format!("Found {count} matching commands for '{query}'"))
@@ -924,6 +1071,55 @@ fn execute_agent_tool(app: &mut NephpicApp, name: &str, args: &Value) -> (bool, 
                 (true, format!("Generated 5-color & 5-gradient palette from {hex} and applied to {target_str}."), format!("Applied palette from {hex}"))
             } else {
                 (false, format!("Invalid hex color: {hex}"), format!("Invalid hex {hex}"))
+            }
+        }
+        "create_text_layer" => {
+            let mut p = json!({
+                "x": args.get("x").and_then(Value::as_f64).unwrap_or(40.0),
+                "y": args.get("y").and_then(Value::as_f64).unwrap_or(80.0),
+                "text": args.get("text").and_then(Value::as_str).unwrap_or("Text"),
+            });
+            for key in ["font", "fontStyle", "color", "align", "name"] {
+                if let Some(v) = args.get(key).filter(|v| v.is_string()) {
+                    p[key] = v.clone();
+                }
+            }
+            if let Some(v) = args.get("size").and_then(Value::as_f64) {
+                p["size"] = json!(v);
+            }
+            match app.run("type.create", p) {
+                Ok(v) => (true, v.to_string(), "Added a text layer".to_string()),
+                Err(e) => (false, e.clone(), format!("Text layer failed: {e}")),
+            }
+        }
+        "create_shape" => {
+            let mut p = json!({ "kind": args.get("kind").and_then(Value::as_str).unwrap_or("rect") });
+            for key in ["rect", "radii", "fill", "stroke", "name", "from", "to", "sides", "path"] {
+                if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                    p[key] = v.clone();
+                }
+            }
+            match app.run("shape.create", p) {
+                Ok(v) => (true, v.to_string(), "Added a shape layer".to_string()),
+                Err(e) => (false, e.clone(), format!("Shape failed: {e}")),
+            }
+        }
+        "vectorize_image" => {
+            let colors = args.get("colors").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let detail = args.get("detail").and_then(Value::as_f64).unwrap_or(0.6) as f32;
+            match crate::ai_design::vectorize(app, colors, detail) {
+                Ok(r) => {
+                    let msg = format!("Vectorized into {} colour shape layers ({} outlines).", r.layers, r.paths);
+                    (true, msg.clone(), msg)
+                }
+                Err(e) => (false, e.clone(), e),
+            }
+        }
+        "make_design_editable" => {
+            let vector_art = args.get("vectorize_artwork").and_then(Value::as_bool).unwrap_or(false);
+            match crate::ai_design::make_editable(app, vector_art) {
+                Ok(m) => (true, m.clone(), "Rebuilt the design as editable layers".to_string()),
+                Err(e) => (false, e.clone(), e),
             }
         }
         other => (false, format!("Unknown tool: {other}"), format!("Unknown tool {other}")),
@@ -983,6 +1179,78 @@ fn agent_tool_definitions() -> Value {
                 "name": "ocr_extract_text_macos",
                 "description": "Extract text and bounding boxes from the active image using on-device macOS Vision OCR.",
                 "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_text_layer",
+                "description": "Add a live, editable text layer. x,y are document pixels of the baseline start.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "size": { "type": "number", "description": "Font size in points." },
+                        "font": { "type": "string", "description": "Font family name." },
+                        "fontStyle": { "type": "string", "description": "e.g. Bold, Italic, Regular." },
+                        "color": { "type": "string", "description": "#rrggbb" },
+                        "align": { "type": "string", "enum": ["left", "center", "right"] },
+                        "name": { "type": "string" }
+                    },
+                    "required": ["text", "x", "y"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_shape",
+                "description": "Add an editable vector shape layer (rect, roundedRect, ellipse, triangle, polygon, star, line or path).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["rect", "roundedRect", "ellipse", "triangle", "polygon", "star", "line", "path"] },
+                        "rect": { "type": "array", "items": { "type": "number" }, "description": "[x, y, w, h] in document pixels." },
+                        "radii": { "description": "Corner radius (roundedRect)." },
+                        "fill": { "description": "#rrggbb, or {\"gradient\":{...}}, or null." },
+                        "stroke": { "type": "object", "description": "{\"width\":px,\"color\":\"#rrggbb\"}" },
+                        "from": { "type": "array", "items": { "type": "number" } },
+                        "to": { "type": "array", "items": { "type": "number" } },
+                        "sides": { "type": "integer" },
+                        "path": { "type": "object", "description": "{\"subpaths\":[{\"closed\":true,\"knots\":[[x,y],...]}]}" },
+                        "name": { "type": "string" }
+                    },
+                    "required": ["kind"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "vectorize_image",
+                "description": "Trace the visible image into editable vector shape layers, one per colour.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "colors": { "type": "integer", "minimum": 2, "maximum": 24, "description": "Number of colours (default 10)." },
+                        "detail": { "type": "number", "minimum": 0, "maximum": 1, "description": "0 = smooth and simple, 1 = detailed (default 0.6)." }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "make_design_editable",
+                "description": "Rebuild a poster, flyer or flat design in the canvas as editable layers: OCR'd text becomes live type layers with matched colour and size, the lettering is removed from a copy of the artwork, the original is hidden. Optionally vectorizes the artwork.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "vectorize_artwork": { "type": "boolean", "description": "Also turn the artwork into vector shapes." }
+                    }
+                }
             }
         },
         {
@@ -1072,96 +1340,132 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Floating inline prompt bar opened from the canvas right-click menu ("✦ Edit with Nephclick AI…").
-/// Targets the active selection (if any) or the currently selected layer.
+/// Floating contextual prompt bar opened from the canvas right-click menu ("Edit with Nephclick AI…"), next to
+/// where the menu was. Targets the active selection (if any) or the selected layer.
 fn show_inline_prompt_bar(app: &mut NephpicApp, ctx: &egui::Context) {
     if !app.ui.nephclick_ai.inline_bar_open {
         return;
     }
     let t = crate::theme::Tokens::get(ctx);
     let screen = ctx.content_rect();
+    let bar_w = 420.0_f32.min(screen.width() - 32.0);
     let pos = egui::pos2(
-        app.ui.nephclick_ai.inline_bar_pos[0].clamp(screen.left() + 16.0, (screen.right() - 420.0).max(screen.left() + 16.0)),
-        app.ui.nephclick_ai.inline_bar_pos[1].clamp(screen.top() + 48.0, (screen.bottom() - 140.0).max(screen.top() + 48.0)),
+        app.ui.nephclick_ai.inline_bar_pos[0].clamp(screen.left() + 16.0, (screen.right() - bar_w - 16.0).max(screen.left() + 16.0)),
+        app.ui.nephclick_ai.inline_bar_pos[1].clamp(screen.top() + 48.0, (screen.bottom() - 160.0).max(screen.top() + 48.0)),
     );
 
-    let target_label = app
+    let (target_kind, layer_name) = app
         .session
         .active()
         .map(|st| {
-            let has_sel = st.doc.selection.is_some();
-            let layer_name = st
-                .active_layer()
-                .and_then(|id| st.doc.layer(id))
-                .map(|l| l.name.as_str())
-                .unwrap_or("Layer");
-            if has_sel {
-                format!("✦ Editing Active Selection on \"{layer_name}\"")
-            } else {
-                format!("✦ Editing Selected Layer: \"{layer_name}\"")
-            }
+            let name = st.active_layer().and_then(|id| st.doc.layer(id)).map(|l| l.name.clone()).unwrap_or_else(|| "Layer".to_string());
+            (if st.doc.selection.is_some() { "Selection" } else { "Layer" }, name)
         })
-        .unwrap_or_else(|| "✦ Edit with Nephclick AI".to_string());
+        .unwrap_or(("Document", String::new()));
 
-    let mut open = app.ui.nephclick_ai.inline_bar_open;
+    let mut close = false;
     let mut run_prompt: Option<String> = None;
+    let mut quick: Option<QuickAction> = None;
+    let busy = app.ui.nephclick_ai.busy;
 
-    egui::Window::new(&target_label)
-        .id(egui::Id::unique("nephclick_inline_context_bar"))
-        .open(&mut open)
+    egui::Area::new(egui::Id::unique("nephclick_inline_context_bar"))
+        .order(egui::Order::Foreground)
         .default_pos(pos)
         .movable(true)
-        .resizable(true)
-        .auto_sized()
-        .frame(
+        .show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(t.card)
-                .stroke(Stroke::new(1.5, t.accent))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::symmetric(12, 10)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.ui.nephclick_ai.inline_prompt)
-                        .hint_text("Describe what to change in this selection or layer…")
-                        .desired_width(300.0),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let btn = egui::Button::new(RichText::new("Generate ✦").size(12.0).strong().color(Color32::WHITE))
-                    .fill(t.accent)
-                    .corner_radius(CornerRadius::same(12))
-                    .min_size(Vec2::new(88.0, 28.0));
-                if (ui.add_enabled(!app.ui.nephclick_ai.busy, btn).clicked() || (enter && !app.ui.nephclick_ai.busy))
-                    && !app.ui.nephclick_ai.inline_prompt.trim().is_empty()
-                {
-                    run_prompt = Some(std::mem::take(&mut app.ui.nephclick_ai.inline_prompt));
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                for (label, prompt) in [
-                    ("Remove BG", "Remove the background on the active layer using macOS Vision"),
-                    ("Enhance", "Enhance contrast, clarity, and color balance of this selection/layer"),
-                    ("Blur BG", "Apply a soft Gaussian blur to the active selection or layer"),
-                    ("Warm Glow", "Add a subtle warm cinematic glow and color balance"),
-                ] {
-                    let chip = egui::Button::new(RichText::new(label).size(11.0).color(t.text_dim))
+                .stroke(Stroke::new(1.0, t.card_border))
+                .corner_radius(CornerRadius::same(14))
+                .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(70) })
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(bar_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                    // Header: icon, what is targeted, close.
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                        paint_agent_icon(ui.painter(), r.center(), 20.0, t.accent, busy, ui.input(|i| i.time));
+                        egui::Frame::NONE.fill(t.accent_soft).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(7, 2)).show(ui, |ui| {
+                            ui.label(RichText::new(target_kind).size(10.5).strong().color(t.accent_text));
+                        });
+                        if !layer_name.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&layer_name).size(11.5).color(t.text_dim)).truncate());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if header_icon_btn(ui, &t, "✕", "Close (Esc)").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    // Prompt field with send button inside one rounded field.
+                    let input_id = egui::Id::unique("nephclick_inline_prompt");
+                    let focused = ui.memory(|m| m.has_focus(input_id));
+                    egui::Frame::NONE
                         .fill(t.field)
-                        .stroke(Stroke::new(1.0, t.card_border))
-                        .corner_radius(CornerRadius::same(10));
-                    if ui.add_enabled(!app.ui.nephclick_ai.busy, chip).clicked() {
-                        run_prompt = Some(prompt.to_string());
-                    }
-                }
-            });
+                        .stroke(Stroke::new(if focused { 1.5 } else { 1.0 }, if focused { t.accent } else { t.card_border }))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut app.ui.nephclick_ai.inline_prompt)
+                                        .id(input_id)
+                                        .hint_text(format!("Describe the change to this {}…", target_kind.to_lowercase()))
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(ui.available_width() - 40.0)
+                                        .font(egui::FontId::proportional(13.0)),
+                                );
+                                if ui.memory(|m| m.focused().is_none()) {
+                                    resp.request_focus();
+                                }
+                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let can = !busy && !app.ui.nephclick_ai.inline_prompt.trim().is_empty();
+                                let (r, b) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                                ui.painter().circle_filled(r.center(), 14.0, if can { t.accent } else { t.card_border });
+                                let c = r.center();
+                                let st = Stroke::new(2.0, Color32::WHITE);
+                                ui.painter().line_segment([c + Vec2::new(0.0, 5.5), c + Vec2::new(0.0, -5.5)], st);
+                                ui.painter().line_segment([c + Vec2::new(-4.5, -1.0), c + Vec2::new(0.0, -5.5)], st);
+                                ui.painter().line_segment([c + Vec2::new(4.5, -1.0), c + Vec2::new(0.0, -5.5)], st);
+                                if (b.on_hover_text("Run (Enter)").clicked() || enter) && can {
+                                    run_prompt = Some(std::mem::take(&mut app.ui.nephclick_ai.inline_prompt));
+                                }
+                            });
+                        });
+                    // Suggestions.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        if ui.add_enabled(!busy, chip(&t, "Remove BG", true)).clicked() {
+                            quick = Some(QuickAction::RemoveBg);
+                        }
+                        for (label, prompt) in [
+                            ("Enhance", "Enhance contrast, clarity and colour balance of this selection or layer"),
+                            ("Blur Background", "Keep the subject sharp and apply a natural lens blur to the background"),
+                            ("Warm Glow", "Add a subtle warm cinematic glow and colour balance"),
+                            ("Fill with…", "Generate a fitting colour palette and fill the selection with its main colour"),
+                        ] {
+                            if ui.add_enabled(!busy, chip(&t, label, false)).on_hover_text(prompt).clicked() {
+                                run_prompt = Some(prompt.to_string());
+                            }
+                        }
+                    });
+                });
         });
 
-    app.ui.nephclick_ai.inline_bar_open = open;
-
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    if close {
+        app.ui.nephclick_ai.inline_bar_open = false;
+    }
+    if let Some(action) = quick {
+        app.ui.nephclick_ai.inline_bar_open = false;
+        run_quick_action(app, action);
+    }
     if let Some(prompt) = run_prompt {
-        let contextual_prompt = format!("{target_label}. Request: {prompt}");
+        let target = if layer_name.is_empty() { target_kind.to_string() } else { format!("{target_kind} on layer \"{layer_name}\"") };
+        let contextual_prompt = format!("Target: the active {target}. Request: {prompt}");
         app.ui.nephclick_ai.inline_bar_open = false;
         app.ui.nephclick_ai.open = true;
         start_agent_turn(app, ctx, contextual_prompt);

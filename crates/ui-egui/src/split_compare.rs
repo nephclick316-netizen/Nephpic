@@ -2,13 +2,13 @@
 //! - Activated from the left-hand Tools panel (3 slots up from the bottom) or `View > Split Before and After`.
 //! - Strictly compares History State #0 (Before) against the current active History state (After),
 //!   updating immediately on `Cmd+Z` / `Cmd+Shift+Z` so undone future states are never shown.
-//! - Intercepts divider drags before canvas tools so dragging never moves, cuts, or edits layers,
-//!   while still allowing smooth zoom and pan anywhere else on the canvas.
+//! - Any primary drag on the canvas slides the divider (it never moves, cuts, or edits layers);
+//!   Space-drag, middle-drag and scrolling still pan, and zoom keeps working.
 //! - Includes Save as Layer and Save as Image (PNG/JPG) buttons in the Options bar.
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use nephpic_doc::{DocId, Layer};
 
 use crate::NephpicApp;
@@ -47,6 +47,8 @@ pub struct SplitCompareState {
     /// Whether the pointer is currently hovering or dragging the dividing line.
     pub dragging: bool,
     pub hovering_divider: bool,
+    /// The pointer is over the compared canvas (where a press moves the divider).
+    pub over_canvas: bool,
 }
 
 impl Default for SplitCompareState {
@@ -58,6 +60,7 @@ impl Default for SplitCompareState {
             single_show_before: true,
             dragging: false,
             hovering_divider: false,
+            over_canvas: false,
         }
     }
 }
@@ -85,7 +88,7 @@ pub fn toggle(app: &mut NephpicApp) {
 
 /// Returns true while the divider itself owns pointer events (hovering or dragging).
 pub fn divider_owns_pointer(app: &NephpicApp) -> bool {
-    app.ui.split_compare.active && (app.ui.split_compare.dragging || app.ui.split_compare.hovering_divider)
+    app.ui.split_compare.active && app.ui.split_compare.dragging
 }
 
 /// Always resolve the first history state (History row 0). When at History row 0 (no undo steps),
@@ -356,6 +359,18 @@ pub fn options_bar_ui(app: &mut NephpicApp, ui: &mut egui::Ui) {
 
 /// Handle divider hover and drag BEFORE canvas tools run, so dragging the divider NEVER triggers
 /// Move, Marquee, Brush, or any other layer-editing tool underneath.
+///
+/// This reads raw pointer input instead of registering an egui widget: the canvas registers its own
+/// full-viewport widget afterwards, and egui gives a drag to the topmost (last) widget, which used to
+/// make every drag pan the canvas instead of moving the divider.
+///
+/// Behaviour (Left/Right and Top/Bottom):
+/// - A primary press anywhere on the canvas jumps the divider to the pointer and dragging slides it,
+///   so the user can scrub between Before and After.
+/// - Holding Space (or using the middle button / trackpad scroll) still pans; Cmd/Ctrl + scroll still zooms.
+/// - Arrow keys nudge the divider (Shift for bigger steps).
+///
+/// In Single View a click on the canvas toggles Before/After.
 pub fn handle_divider_input(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_rect: Rect, doc_rect: Rect) {
     if !app.ui.split_compare.active || doc_rect.width() < 2.0 || doc_rect.height() < 2.0 {
         app.ui.split_compare.dragging = false;
@@ -363,47 +378,109 @@ pub fn handle_divider_input(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_re
         return;
     }
     let ctx = ui.ctx().clone();
-    match app.ui.split_compare.mode {
-        SplitCompareMode::Single => {
-            app.ui.split_compare.dragging = false;
-            app.ui.split_compare.hovering_divider = false;
-        }
-        SplitCompareMode::LeftRight => {
-            let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
-            let split_x = egui::lerp(doc_rect.left()..=doc_rect.right(), ratio);
-            let line_top = doc_rect.top().max(viewport_rect.top());
-            let line_bot = doc_rect.bottom().min(viewport_rect.bottom());
-            let hit_rect = Rect::from_min_max(Pos2::new(split_x - 14.0, line_top), Pos2::new(split_x + 14.0, line_bot));
-            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_lr_divider"), Sense::click_and_drag());
-            let hovered = resp.hovered();
-            let dragged = resp.dragged() || (app.ui.split_compare.dragging && ctx.input(|i| i.pointer.primary_down()));
-            app.ui.split_compare.hovering_divider = hovered;
-            app.ui.split_compare.dragging = dragged;
-            if hovered || dragged {
-                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
-            }
-            if dragged && let Some(pos) = ctx.pointer_interact_pos() {
-                app.ui.split_compare.split_ratio = ((pos.x - doc_rect.left()) / doc_rect.width()).clamp(0.0, 1.0);
-            }
-        }
-        SplitCompareMode::TopBottom => {
-            let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
-            let split_y = egui::lerp(doc_rect.top()..=doc_rect.bottom(), ratio);
-            let line_left = doc_rect.left().max(viewport_rect.left());
-            let line_right = doc_rect.right().min(viewport_rect.right());
-            let hit_rect = Rect::from_min_max(Pos2::new(line_left, split_y - 14.0), Pos2::new(line_right, split_y + 14.0));
-            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_tb_divider"), Sense::click_and_drag());
-            let hovered = resp.hovered();
-            let dragged = resp.dragged() || (app.ui.split_compare.dragging && ctx.input(|i| i.pointer.primary_down()));
-            app.ui.split_compare.hovering_divider = hovered;
-            app.ui.split_compare.dragging = dragged;
-            if hovered || dragged {
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            if dragged && let Some(pos) = ctx.pointer_interact_pos() {
-                app.ui.split_compare.split_ratio = ((pos.y - doc_rect.top()) / doc_rect.height()).clamp(0.0, 1.0);
+    let layer = ui.layer_id();
+    let (pointer, pressed, released, primary_down, space_down) = ctx.input(|i| {
+        (
+            i.pointer.interact_pos().or(i.pointer.hover_pos()),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.primary_down(),
+            i.key_down(egui::Key::Space),
+        )
+    });
+    // The pointer is over this canvas only when no floating window, menu or panel sits on top of it.
+    let over_canvas = pointer.is_some_and(|p| viewport_rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == layer));
+    let state = &mut app.ui.split_compare;
+    state.over_canvas = over_canvas;
+
+    if state.mode == SplitCompareMode::Single {
+        state.dragging = false;
+        state.hovering_divider = over_canvas && !space_down;
+        if over_canvas && !space_down {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+            if pressed {
+                state.single_show_before = !state.single_show_before;
             }
         }
+        return;
+    }
+
+    let horizontal = state.mode == SplitCompareMode::LeftRight;
+    let ratio_at = |p: Pos2| -> f32 {
+        if horizontal {
+            ((p.x - doc_rect.left()) / doc_rect.width()).clamp(0.0, 1.0)
+        } else {
+            ((p.y - doc_rect.top()) / doc_rect.height()).clamp(0.0, 1.0)
+        }
+    };
+
+    // Start a divider drag on any primary press over the canvas (unless Space is held for panning).
+    if pressed && over_canvas && !space_down {
+        state.dragging = true;
+    }
+    if released || !primary_down {
+        if released && state.dragging {
+            // Final position on release.
+            if let Some(p) = pointer {
+                state.split_ratio = ratio_at(p);
+            }
+        }
+        state.dragging = state.dragging && primary_down && !released;
+    }
+    if state.dragging
+        && let Some(p) = pointer
+    {
+        state.split_ratio = ratio_at(p);
+    }
+
+    // Keyboard nudge while the compare is active and no text field has focus.
+    if !ctx.egui_wants_keyboard_input() {
+        let (left, right, up, down, shift) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.modifiers.shift,
+            )
+        });
+        let step = if shift { 0.1 } else { 0.01 };
+        let delta = if horizontal {
+            (right as i32 - left as i32) as f32 * step
+        } else {
+            (down as i32 - up as i32) as f32 * step
+        };
+        if delta != 0.0 {
+            state.split_ratio = (state.split_ratio + delta).clamp(0.0, 1.0);
+        }
+    }
+
+    let near_line = pointer.is_some_and(|p| {
+        let line = if horizontal {
+            egui::lerp(doc_rect.left()..=doc_rect.right(), state.split_ratio)
+        } else {
+            egui::lerp(doc_rect.top()..=doc_rect.bottom(), state.split_ratio)
+        };
+        let d = if horizontal { (p.x - line).abs() } else { (p.y - line).abs() };
+        d <= 18.0
+    });
+    state.hovering_divider = over_canvas && !space_down && near_line;
+    if state.dragging || (over_canvas && !space_down) {
+        ctx.set_cursor_icon(if horizontal { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+    }
+    if state.dragging {
+        ctx.request_repaint();
+    }
+}
+
+/// After the canvas ran (in Hand mode): keep the divider's cursor over the Hand tool's while the divider owns the pointer.
+pub fn after_canvas(app: &NephpicApp, ctx: &egui::Context) {
+    let st = &app.ui.split_compare;
+    if !st.active || st.mode == SplitCompareMode::Single || ctx.input(|i| i.key_down(egui::Key::Space)) {
+        return;
+    }
+    if st.dragging || st.over_canvas {
+        ctx.set_cursor_icon(if st.mode == SplitCompareMode::LeftRight { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
     }
 }
 

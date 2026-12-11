@@ -42,7 +42,7 @@ pub enum MixerSubTab {
     All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BokehShape {
     #[default]
     Circle,
@@ -104,6 +104,12 @@ pub struct RawDevelopParams {
     pub focus_near: f32,       // 0..=1
     pub focus_far: f32,        // 0..=1
     pub visualize_depth: bool,
+    /// The bokeh / blur type the Lens Blur draws.
+    #[serde(default)]
+    pub lens_blur_shape: BokehShape,
+    /// The detected subject, kept sharp by Lens Blur (not saved with presets).
+    #[serde(skip)]
+    pub subject_mask: crate::raw_lens_blur::MaskHandle,
     // Calibration (Img 7)
     pub cal_shadow_tint: f32,
     pub cal_red_hue: f32,
@@ -176,6 +182,8 @@ impl Default for RawDevelopParams {
             focus_near: 0.2,
             focus_far: 0.7,
             visualize_depth: false,
+            lens_blur_shape: BokehShape::Circle,
+            subject_mask: crate::raw_lens_blur::MaskHandle::default(),
             cal_shadow_tint: 0.0,
             cal_red_hue: 0.0,
             cal_red_sat: 0.0,
@@ -233,6 +241,10 @@ pub struct RawDeveloperState {
     pub batch: Vec<BatchImageItem>,
     pub active_batch_idx: usize,
     pub status: String,
+    /// Lens Blur asked for subject detection (handled where the preview pixels are at hand).
+    pub lens_detect_requested: bool,
+    /// Subject detection is running.
+    pub lens_detecting: bool,
 }
 
 impl Default for RawDeveloperState {
@@ -252,6 +264,8 @@ impl Default for RawDeveloperState {
             batch: Vec::new(),
             active_batch_idx: 0,
             status: String::new(),
+            lens_detect_requested: false,
+            lens_detecting: false,
         }
     }
 }
@@ -459,12 +473,6 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
                 g *= vmul;
                 b *= vmul;
             }
-            if p.lens_blur_on && p.visualize_depth {
-                let depth = ((nx * nx + ny * ny).sqrt() * 1.4).clamp(0.0, 1.0);
-                r = (1.0 - depth) * 0.95 + depth * 0.18;
-                g = (1.0 - depth) * 0.55 + depth * 0.12;
-                b = (1.0 - depth) * 0.15 + depth * 0.72;
-            }
 
             // 9. Film Grain
             if p.grain > 0.5 {
@@ -489,35 +497,12 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
         }
     }
 
-    // Optional fast box blur pass when Lens Blur is active (blurs outer depth zone)
-    if p.lens_blur_on && p.lens_blur_amount > 2.0 && !p.visualize_depth {
-        let radius = ((p.lens_blur_amount / 20.0).round() as i32).clamp(1, 5);
-        let snap = out.clone();
-        for y in 0..h {
-            let ny = (y as f32 - cy) / hf;
-            for x in 0..w {
-                let nx = (x as f32 - cx) / wf;
-                let depth = (nx * nx + ny * ny).sqrt() * 1.3;
-                if depth >= p.focus_near && depth <= p.focus_far {
-                    continue;
-                }
-                let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
-                for dy in -radius..=radius {
-                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as u32;
-                    for dx in -radius..=radius {
-                        let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as u32;
-                        let idx = ((yy * w + xx) * 4) as usize;
-                        sr += snap[idx] as u32;
-                        sg += snap[idx + 1] as u32;
-                        sb += snap[idx + 2] as u32;
-                        cnt += 1;
-                    }
-                }
-                let dst = ((y * w + x) * 4) as usize;
-                out[dst] = (sr / cnt) as u8;
-                out[dst + 1] = (sg / cnt) as u8;
-                out[dst + 2] = (sb / cnt) as u8;
-            }
+    // Subject-aware Lens Blur (or its depth view).
+    if p.lens_blur_on {
+        if p.visualize_depth {
+            crate::raw_lens_blur::visualize(&mut out, w, h, p);
+        } else if p.lens_blur_amount > 0.5 {
+            crate::raw_lens_blur::apply(&mut out, w, h, p);
         }
     }
 
@@ -751,7 +736,26 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
     let screen = ctx.content_rect().size();
     let win_w = (screen.x * 0.92).clamp(760.0, 1440.0);
     let win_h = (screen.y * 0.88).clamp(520.0, 920.0);
+    // Lens Blur subject detection: start it on the preview's pixels, and pick up a finished one.
+    if let Some(done) = crate::raw_lens_blur::poll_subject_detection(ctx) {
+        app.ui.raw_developer.lens_detecting = false;
+        match done {
+            Ok(mask) => {
+                app.ui.raw_developer.params.subject_mask = crate::raw_lens_blur::MaskHandle(Some(Arc::new(mask)));
+                app.ui.raw_developer.status = "Subject selected: Lens Blur keeps it sharp.".to_string();
+            }
+            Err(e) => app.ui.raw_developer.status = format!("Couldn't select the subject ({e}). Lens Blur focuses on the centre."),
+        }
+    }
     let preview = ensure_preview_cache(app, ctx);
+    if std::mem::take(&mut app.ui.raw_developer.lens_detect_requested)
+        && !crate::raw_lens_blur::detecting(ctx)
+        && let Some(pv) = preview.as_ref()
+    {
+        app.ui.raw_developer.lens_detecting = true;
+        app.ui.raw_developer.status = "Detecting the subject…".to_string();
+        crate::raw_lens_blur::start_subject_detection(ctx, pv.source_w, pv.source_h, pv.source_rgba.clone());
+    }
 
     let mut open = app.ui.raw_developer.open;
     let mut apply_ok = false;
@@ -884,7 +888,9 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     if ui.button("Sync to All").on_hover_text("Copy current settings to all images in the filmstrip").clicked() {
                         let cur = st.params.clone();
                         for b in &mut st.batch {
+                            let own_mask = std::mem::take(&mut b.params.subject_mask);
                             b.params = cur.clone();
+                            b.params.subject_mask = own_mask;
                         }
                         st.status = format!("Synced RAW settings to all {} images.", st.batch.len());
                     }
@@ -976,7 +982,10 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     && let Ok(dec) = nephpic_codecs::decode(&bytes)
                 {
                     let rgba = dec.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
-                    let (proc_rgba, _, _, _) = process_raw_rgba(rgba.data(), rgba.width(), rgba.height(), &item.params);
+                    let mut item_params = item.params.clone();
+                    // A subject mask belongs to the image it was detected on.
+                    item_params.subject_mask = crate::raw_lens_blur::MaskHandle::default();
+                    let (proc_rgba, _, _, _) = process_raw_rgba(rgba.data(), rgba.width(), rgba.height(), &item_params);
                     if let Ok(img) = nephpic_codecs::Image::from_u8(rgba.width(), rgba.height(), nephpic_codecs::ChannelLayout::Rgba, proc_rgba)
                         && let Ok(png) = nephpic_codecs::encode(&img, nephpic_codecs::Format::Png, &Default::default())
                     {
@@ -1017,10 +1026,18 @@ fn slider_row(ui: &mut egui::Ui, label: &str, val: &mut f32, range: std::ops::Ra
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(11.5));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::DragValue::new(val).range(range.clone()).speed(0.5));
+            let span = (*range.end() - *range.start()).abs();
+            ui.add(egui::DragValue::new(val).range(range.clone()).speed((span / 200.0).max(0.001)));
         });
     });
-    ui.add(egui::Slider::new(val, range).show_value(false));
+    full_width_slider(ui, val, range);
+}
+
+/// A slider that spans the panel's whole width (egui sizes sliders by `slider_width`, not the space left).
+fn full_width_slider(ui: &mut egui::Ui, val: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
+    let w = (ui.available_width() - 2.0).max(60.0);
+    ui.spacing_mut().slider_width = w;
+    ui.add_sized([w, 18.0], egui::Slider::new(val, range).show_value(false))
 }
 
 fn draw_edit_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState, preview: Option<&RawPreviewCache>, ai_auto_grade: &mut bool) {
@@ -1188,28 +1205,60 @@ fn draw_edit_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDevelo
     });
 
     // 8. Lens Blur (Img 6)
-    egui::CollapsingHeader::new("Lens Blur").default_open(false).show(ui, |ui| {
+    egui::CollapsingHeader::new("Lens Blur").default_open(st.params.lens_blur_on).show(ui, |ui| {
+        let was_on = st.params.lens_blur_on;
         ui.checkbox(&mut st.params.lens_blur_on, "Apply");
+        if st.params.lens_blur_on && !was_on && st.params.subject_mask.0.is_none() {
+            st.lens_detect_requested = true;
+        }
         ui.add_enabled_ui(st.params.lens_blur_on, |ui| {
-            slider_row(ui, "Blur Amount", &mut st.params.lens_blur_amount, 0.0..=100.0);
+            // Subject: detected with on-device Vision and kept sharp.
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Bokeh:").size(11.5));
-                for (b, g) in [
-                    (BokehShape::Circle, "●"),
-                    (BokehShape::Bubble, "○"),
-                    (BokehShape::FiveBlade, "⬟"),
-                    (BokehShape::Ring, "◎"),
-                    (BokehShape::CatEye, "⬮"),
+                let (label, color) = if st.lens_detecting {
+                    ("Detecting subject…".to_string(), t.text_dim)
+                } else if st.params.subject_mask.0.is_some() {
+                    ("✓ Subject selected".to_string(), Color32::from_rgb(34, 154, 78))
+                } else {
+                    ("No subject yet (centre focus)".to_string(), t.text_dim)
+                };
+                ui.label(RichText::new(label).size(11.5).color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if st.params.subject_mask.0.is_some()
+                        && ui.small_button("Clear").on_hover_text("Forget the subject and focus on the centre").clicked()
+                    {
+                        st.params.subject_mask = crate::raw_lens_blur::MaskHandle::default();
+                    }
+                    let text = if st.params.subject_mask.0.is_some() { "Re-detect" } else { "Select Subject" };
+                    if ui.add_enabled(!st.lens_detecting, egui::Button::new(text)).on_hover_text("Find the subject and keep it sharp").clicked() {
+                        st.lens_detect_requested = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            slider_row(ui, "Blur Amount", &mut st.params.lens_blur_amount, 0.0..=100.0);
+            ui.label(RichText::new("Blur Type").size(11.5));
+            ui.horizontal_wrapped(|ui| {
+                for (b, g, name) in [
+                    (BokehShape::Circle, "●", "Circle: smooth, natural round bokeh"),
+                    (BokehShape::Bubble, "○", "Bubble: bright-edged soap-bubble bokeh"),
+                    (BokehShape::FiveBlade, "⬟", "5-Blade: pentagonal aperture bokeh"),
+                    (BokehShape::Ring, "◎", "Ring: mirror-lens donut bokeh"),
+                    (BokehShape::CatEye, "⬮", "Cat Eye: swirly vintage bokeh toward the edges"),
                 ] {
-                    if ui.selectable_label(st.bokeh_shape == b, g).clicked() {
+                    if ui.selectable_label(st.params.lens_blur_shape == b, RichText::new(g).size(15.0)).on_hover_text(name).clicked() {
+                        st.params.lens_blur_shape = b;
                         st.bokeh_shape = b;
                     }
                 }
             });
-            slider_row(ui, "Cat Eye", &mut st.params.cat_eye, 0.0..=100.0);
             slider_row(ui, "Bokeh Boost", &mut st.params.bokeh_boost, 0.0..=100.0);
+            slider_row(ui, "Cat Eye", &mut st.params.cat_eye, 0.0..=100.0);
+            ui.label(RichText::new("Focal Range (distance from the subject)").size(11.0).color(t.text_dim));
             slider_row(ui, "Focus Near", &mut st.params.focus_near, 0.0..=1.0);
             slider_row(ui, "Focus Far", &mut st.params.focus_far, 0.0..=1.0);
+            if st.params.focus_far < st.params.focus_near {
+                st.params.focus_far = st.params.focus_near;
+            }
             ui.checkbox(&mut st.params.visualize_depth, "Visualize Depth");
         });
     });
@@ -1261,7 +1310,7 @@ fn draw_color_wheel(ui: &mut egui::Ui, t: &crate::theme::Tokens, label: &str, wh
     ui.painter().circle_filled(dot, 4.5, Color32::WHITE);
     ui.painter().circle_stroke(dot, 4.5, Stroke::new(1.2, Color32::BLACK));
 
-    ui.add(egui::Slider::new(&mut wheel[2], -1.0..=1.0).show_value(false));
+    full_width_slider(ui, &mut wheel[2], -1.0..=1.0);
 }
 
 fn draw_geometry_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
@@ -1365,7 +1414,9 @@ fn draw_presets_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDev
             let cloned = st.user_presets.clone();
             for p in cloned {
                 if ui.button(&p.name).clicked() {
+                    let mask = std::mem::take(&mut st.params.subject_mask);
                     st.params = p.params.clone();
+                    st.params.subject_mask = mask;
                     st.status = format!("Applied preset '{}'.", p.name);
                 }
             }
@@ -1375,7 +1426,9 @@ fn draw_presets_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDev
     for (cat, name, preset_params) in builtin_raw_presets() {
         egui::CollapsingHeader::new(cat).default_open(false).show(ui, |ui| {
             if ui.button(name).clicked() {
+                let mask = std::mem::take(&mut st.params.subject_mask);
                 st.params = preset_params.clone();
+                st.params.subject_mask = mask;
                 st.status = format!("Applied '{name}'.");
             }
         });

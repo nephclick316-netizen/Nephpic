@@ -19,9 +19,9 @@ use craft::theme::Srgba;
 use craft::ui::buttons::{IconButton, ToggleButton};
 use craft::ui::canvas_controls::{TaskBar, TaskBarCx};
 use craft::ui::choice::Swatch;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::display::Divider;
-use craft::ui::pickers::Select;
+use craft::font_manager::picker::FontPicker;
 use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 use serde_json::json;
@@ -138,7 +138,7 @@ fn type_unit(app: &NephpicApp) -> (f32, &'static str) {
 /// font family, size, colour, three alignments, warp text, ⋯ menu.
 fn contents(app: &mut NephpicApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>) {
     use super::defaults::{apply, shown_scale};
-    use super::fonts::{families, selected_style, styles};
+    use super::fonts::{selected_style, styles};
     use super::options_bar::styles_at;
 
     // Current styles — font, size, colour.
@@ -150,11 +150,30 @@ fn contents(app: &mut NephpicApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>) {
         None => (o.type_font.clone(), o.type_style.clone(), o.type_size),
     };
 
-    // 1. Font family dropdown
-    let font_families = families();
-    let entries: Vec<Entry<String>> = font_families.iter().map(|f| Entry::new(f.clone(), f.clone())).collect();
-    let pick = Select::new(label(tl!("Font")), Bind::bound(&mut fam), &entries).show(ui);
-    if pick.events.committed().is_some() {
+    // 1. Font family: the searchable picker of every installed, bundled and served family, each row previewed
+    // in its own face, with favourites, recents, filters and a live preview on hover (as the Options bar's).
+    let mut font_state = super::fonts::font_state(app);
+    let picked = {
+        let catalog = nephpic_text::fonts::catalog();
+        let mut picker = FontPicker::new(label(tl!("Font")), Bind::bound(&mut fam), catalog)
+            .served(&font_state.served)
+            .scripts(&super::fonts::PICKER_SCRIPTS)
+            .settings(Bind::bound(&mut font_state.settings))
+            .filters(Bind::bound(&mut font_state.filters));
+        if let Some(text) = font_state.preview_text.as_deref() {
+            picker = picker.preview_text(text);
+        }
+        let out = picker.show(ui);
+        let committed = out.edit.events.committed().is_some() || out.picked.is_some();
+        (committed, out.picked_style)
+    };
+    super::fonts::finish_font_state(app, font_state);
+    let (family_committed, picked_style) = picked;
+    if let Some(picked_style) = picked_style {
+        app.ui.tool_options.type_font = fam.clone();
+        app.ui.tool_options.type_style = picked_style.clone();
+        apply(app, json!({"font": fam, "fontStyle": picked_style}), None);
+    } else if family_committed {
         app.ui.tool_options.type_font = fam.clone();
         let st = styles(&fam);
         if !st.contains(&style) {

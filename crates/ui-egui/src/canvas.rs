@@ -244,6 +244,7 @@ pub fn canvas_view(
         if lock_pan {
             view.center = prev_center;
         }
+        crate::split_compare::after_canvas(app, &ctx);
     }
     if active && app.ui.split_compare.active {
         let cv = view.canvas_view(rect, ppp, flip, aspect);

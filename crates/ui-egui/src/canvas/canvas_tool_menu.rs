@@ -2240,14 +2240,14 @@ pub fn entries(app: &NephpicApp, menu: &CanvasToolMenu) -> Vec<Entry<String>> {
     };
     if let Some(mut rows) = own {
         let mut with_ai = vec![
-            Entry::new("nephclick.contextEdit".to_string(), "✦ Edit with Nephclick AI…").enabled(here),
+            Entry::new("nephclick.contextEdit".to_string(), "Edit with Nephclick Agent…").enabled(here),
             Entry::separator(),
         ];
         with_ai.extend(if here { rows } else { rows.drain(..).map(|e| e.enabled(false)).collect() });
         return with_ai;
     }
     let mut out = vec![
-        Entry::new("nephclick.contextEdit".to_string(), "✦ Edit with Nephclick AI…").enabled(here),
+        Entry::new("nephclick.contextEdit".to_string(), "Edit with Nephclick Agent…").enabled(here),
         Entry::separator(),
     ];
     let spelling = spelling_rows(menu);

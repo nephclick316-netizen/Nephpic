@@ -375,9 +375,12 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         let colors = app.ui.color_palette.colors;
         for (idx, rgb) in colors.iter().enumerate() {
             let name = format!("Palette {} ({})", idx + 1, format_hex_rgb(*rgb));
-            let _ = app.run("swatches.add", json!({ "name": name, "color": [rgb[0], rgb[1], rgb[2], 255] }));
+            if let Err(e) = app.run("swatches.add", json!({ "name": name, "color": [rgb[0], rgb[1], rgb[2], 255] })) {
+                app.ui.color_palette.status = format!("Couldn't add swatches: {e}");
+                return;
+            }
         }
-        app.ui.color_palette.status = "Added all 5 palette colors to Swatches.".to_string();
+        app.ui.color_palette.status = "Added all 5 palette colours to Swatches.".to_string();
     }
 
     if let Some(target) = apply_request {
@@ -409,83 +412,98 @@ pub fn apply_selection(app: &mut NephpicApp, target: ApplyTarget) {
         other => other,
     };
 
-    let msg = match effective_target {
-        ApplyTarget::Fill | ApplyTarget::Auto => {
-            let _ = app.run("color.setForeground", json!({ "color": hex }));
-            if app.session.active().is_some() {
-                match selected {
-                    PaletteSelection::Color(_) => {
-                        let _ = app.run("edit.fill", json!({ "use": "foregroundColor" }));
-                        format!("Applied {hex} to Fill.")
-                    }
-                    PaletteSelection::Gradient(gi) => {
-                        let g = app.ui.color_palette.gradients[gi];
-                        apply_gradient_overlay(app, g);
-                        format!("Applied Gradient {} ({} → {}) to Fill.", gi + 1, format_hex_rgb(g[0]), format_hex_rgb(g[2]))
-                    }
+    let rgba = [rgb[0], rgb[1], rgb[2], 255];
+    let has_doc = app.session.active().is_some();
+    let result: Result<String, String> = match effective_target {
+        ApplyTarget::Fill | ApplyTarget::Auto => (|| {
+            app.run("tools.setColors", json!({ "foreground": rgba }))?;
+            if !has_doc {
+                return Ok(format!("Set Foreground color to {hex}. Open a document to fill."));
+            }
+            match selected {
+                PaletteSelection::Color(_) => {
+                    app.run("edit.fill", json!({ "contents": "color", "color": hex }))?;
+                    Ok(format!("Filled with {hex}."))
                 }
-            } else {
-                format!("Set Foreground Fill color to {hex}.")
-            }
-        }
-        ApplyTarget::Stroke => {
-            let _ = app.run("color.setBackground", json!({ "color": hex }));
-            if app.session.active().is_some() {
-                let _ = app.run("layer.effects.stroke", json!({ "color": hex, "size": 4.0 }));
-            }
-            format!("Applied {hex} to Stroke.")
-        }
-        ApplyTarget::LayerEffect => {
-            if app.session.active().is_some() {
-                match selected {
-                    PaletteSelection::Color(_) => {
-                        let _ = app.run("layer.effects.colorOverlay", json!({ "color": hex, "opacity": 1.0 }));
-                        format!("Applied Color Overlay ({hex}) as Layer Effect.")
-                    }
-                    PaletteSelection::Gradient(gi) => {
-                        let g = app.ui.color_palette.gradients[gi];
-                        apply_gradient_overlay(app, g);
-                        format!("Applied Gradient Overlay {} ({} → {}) as Layer Effect.", gi + 1, format_hex_rgb(g[0]), format_hex_rgb(g[2]))
-                    }
+                PaletteSelection::Gradient(gi) => {
+                    let g = app.ui.color_palette.gradients[gi];
+                    apply_gradient_overlay(app, g)?;
+                    Ok(format!("Applied Gradient {} ({} → {}).", gi + 1, format_hex_rgb(g[0]), format_hex_rgb(g[2])))
                 }
-            } else {
-                format!("Open a document to apply {hex} as a Layer Effect.")
             }
-        }
-        ApplyTarget::RectangleTool => {
+        })(),
+        ApplyTarget::Stroke => (|| {
+            app.run("tools.setColors", json!({ "background": rgba }))?;
+            if !has_doc {
+                return Ok(format!("Set Background color to {hex}. Open a document to add a stroke."));
+            }
+            app.run("layer.layerStyle.stroke", json!({ "color": hex, "size": 4, "position": "outside", "add": true }))?;
+            Ok(format!("Added a {hex} stroke to the layer."))
+        })(),
+        ApplyTarget::LayerEffect => (|| {
+            if !has_doc {
+                return Ok(format!("Open a document to apply {hex} as a Layer Effect."));
+            }
+            match selected {
+                PaletteSelection::Color(_) => {
+                    app.run("layer.layerStyle.colorOverlay", json!({ "color": hex, "opacity": 100, "add": true }))?;
+                    Ok(format!("Applied Color Overlay ({hex}) as a Layer Effect."))
+                }
+                PaletteSelection::Gradient(gi) => {
+                    let g = app.ui.color_palette.gradients[gi];
+                    apply_gradient_overlay(app, g)?;
+                    Ok(format!("Applied Gradient Overlay {} ({} → {}).", gi + 1, format_hex_rgb(g[0]), format_hex_rgb(g[2])))
+                }
+            }
+        })(),
+        ApplyTarget::RectangleTool => (|| {
+            app.run("tools.setColors", json!({ "foreground": rgba }))?;
             app.ui.tool = crate::state::Tool::Rectangle;
-            let _ = app.run("color.setForeground", json!({ "color": hex }));
-            format!("Switched to Rectangle Tool with {hex} fill.")
-        }
-        ApplyTarget::Text => {
-            app.ui.tool = crate::state::Tool::Type;
-            let _ = app.run("color.setForeground", json!({ "color": hex }));
-            if app.session.active().is_some() {
-                let _ = app.run("type.setColor", json!({ "color": hex }));
+            Ok(format!("Rectangle Tool ready with {hex} fill."))
+        })(),
+        ApplyTarget::Text => (|| {
+            app.run("tools.setColors", json!({ "foreground": rgba }))?;
+            let on_type_layer = app
+                .session
+                .active()
+                .and_then(|st| st.active_layer().and_then(|id| st.doc.layer(id)).map(|l| matches!(l.content, nephpic_doc::LayerContent::Text(_))))
+                .unwrap_or(false);
+            if on_type_layer {
+                app.run("type.setStyle", json!({ "color": hex }))?;
+                Ok(format!("Applied {hex} to the selected text."))
+            } else {
+                app.ui.tool = crate::state::Tool::Type;
+                Ok(format!("Type Tool ready with {hex}. Select a text layer to recolour existing text."))
             }
-            format!("Applied {hex} to Text.")
-        }
+        })(),
     };
 
-    app.ui.color_palette.status = msg;
+    match result {
+        Ok(msg) => {
+            app.ui.color_palette.status = msg;
+        }
+        Err(e) => {
+            app.ui.color_palette.status = format!("Couldn't apply {hex}: {e}");
+            app.ui.status = app.ui.color_palette.status.clone();
+            app.ui.status_error = true;
+        }
+    }
 }
 
-fn apply_gradient_overlay(app: &mut NephpicApp, stops: [[u8; 3]; 3]) {
+fn apply_gradient_overlay(app: &mut NephpicApp, stops: [[u8; 3]; 3]) -> Result<(), String> {
     let c0 = format_hex_rgb(stops[0]);
     let c1 = format_hex_rgb(stops[1]);
     let c2 = format_hex_rgb(stops[2]);
-    let _ = app.run(
-        "layer.effects.gradientOverlay",
+    app.run(
+        "layer.layerStyle.gradientOverlay",
         json!({
             "angle": 135.0,
-            "opacity": 1.0,
-            "stops": [
-                { "position": 0.0, "color": c0 },
-                { "position": 0.5, "color": c1 },
-                { "position": 1.0, "color": c2 }
-            ]
+            "opacity": 100,
+            "add": true,
+            "stops": [[0.0, c0], [0.5, c1], [1.0, c2]]
         }),
-    );
+    )
+    .map(|_| ())
 }
 
 fn paint_horizontal_gradient(painter: &egui::Painter, rect: Rect, stops: [[u8; 3]; 3]) {
