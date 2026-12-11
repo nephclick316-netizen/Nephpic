@@ -863,18 +863,22 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                 if ui.button("+ Add Images…").on_hover_text("Load multiple images to edit in batch").clicked() {
                     add_batch_images = true;
                 }
+                let mut switch_to: Option<usize> = None;
                 for (i, item) in st.batch.iter().enumerate() {
                     let active = st.active_batch_idx == i;
                     let btn = egui::Button::new(RichText::new(&item.name).size(11.0).color(if active { t.primary_text } else { t.text }))
                         .fill(if active { t.primary_bg } else { t.field })
                         .corner_radius(CornerRadius::same(8));
                     if ui.add(btn).clicked() {
-                        if let Some(cur) = st.batch.get_mut(st.active_batch_idx) {
-                            cur.params = st.params.clone();
-                        }
-                        st.active_batch_idx = i;
-                        st.params = st.batch[i].params.clone();
+                        switch_to = Some(i);
                     }
+                }
+                if let Some(i) = switch_to {
+                    if let Some(cur) = st.batch.get_mut(st.active_batch_idx) {
+                        cur.params = st.params.clone();
+                    }
+                    st.active_batch_idx = i;
+                    st.params = st.batch[i].params.clone();
                 }
                 if st.batch.len() > 1 {
                     if ui.button("Sync to All").on_hover_text("Copy current settings to all images in the filmstrip").clicked() {
