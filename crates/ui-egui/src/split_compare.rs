@@ -1,10 +1,15 @@
 //! Split Before and After (Quick Compare) tool:
 //! - Activated from the left-hand Tools panel (3 slots up from the bottom) or `View > Split Before and After`.
-//! - Options bar provides 3 modes: Left/Right Split View, Top/Bottom Split View, and Single View.
-//! - Hover anywhere along the dividing line to drag & wipe in real time while still zooming/panning the canvas.
+//! - Strictly compares History State #0 (Before) against the current active History state (After),
+//!   updating immediately on `Cmd+Z` / `Cmd+Shift+Z` so undone future states are never shown.
+//! - Intercepts divider drags before canvas tools so dragging never moves, cuts, or edits layers,
+//!   while still allowing smooth zoom and pan anywhere else on the canvas.
+//! - Includes Save as Layer and Save as Image (PNG/JPG) buttons in the Options bar.
+
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use nephpic_doc::DocId;
+use nephpic_doc::{DocId, Layer};
 
 use crate::NephpicApp;
 
@@ -37,12 +42,11 @@ pub struct SplitCompareState {
     pub mode: SplitCompareMode,
     /// Normalized divider position in `[0.0, 1.0]` along the canvas width (LeftRight) or height (TopBottom).
     pub split_ratio: f32,
-    /// In Single View mode, whether the canvas currently shows the Before (original) image.
+    /// In Single View mode, whether the canvas currently shows the Before (first history) image.
     pub single_show_before: bool,
-    /// Whether the user is actively dragging the dividing line.
+    /// Whether the pointer is currently hovering or dragging the dividing line.
     pub dragging: bool,
-    /// Bumped whenever the user clicks "Set Current as Before" to recapture the Before texture.
-    pub capture_generation: u64,
+    pub hovering_divider: bool,
 }
 
 impl Default for SplitCompareState {
@@ -53,122 +57,357 @@ impl Default for SplitCompareState {
             split_ratio: 0.5,
             single_show_before: true,
             dragging: false,
-            capture_generation: 0,
+            hovering_divider: false,
         }
     }
 }
 
-/// Cached GPU texture of the "Before" composite for a document, stored in egui's temp memory.
+/// Cached GPU texture of the "Before" composite (History State #0), invalidated automatically
+/// whenever the document or history generation changes.
 #[derive(Clone)]
 struct BeforeCache {
     doc_id: DocId,
-    generation: u64,
+    history_gen: u64,
+    past_len: usize,
     texture: egui::TextureHandle,
 }
 
 fn before_cache_id() -> egui::Id {
-    egui::Id::unique("nephclick_split_compare_before_cache")
+    egui::Id::unique("nephclick_split_compare_before_cache_v2")
 }
 
 /// Toggle Split Before & After on or off.
 pub fn toggle(app: &mut NephpicApp) {
     app.ui.split_compare.active = !app.ui.split_compare.active;
     app.ui.split_compare.dragging = false;
+    app.ui.split_compare.hovering_divider = false;
 }
 
-/// Ensure we have a Before texture for the active document.
-/// Uses the document's earliest history snapshot (the original opened state) if available,
-/// otherwise captures the current document composite.
+/// Returns true while the divider itself owns pointer events (hovering or dragging).
+pub fn divider_owns_pointer(app: &NephpicApp) -> bool {
+    app.ui.split_compare.active && (app.ui.split_compare.dragging || app.ui.split_compare.hovering_divider)
+}
+
+/// Always resolve the first history state (History row 0). When at History row 0 (no undo steps),
+/// Before equals the current document so an undone future state is never shown.
+fn first_history_doc(st: &nephpic_engine::DocState) -> Arc<nephpic_doc::Document> {
+    st.history.row_doc(0, &st.doc).unwrap_or_else(|| Arc::clone(&st.doc))
+}
+
+/// Ensure we have a fresh Before texture for History State #0.
 fn ensure_before_texture(app: &NephpicApp, ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
     let doc_id = st.doc.id;
-    let capture_gen = app.ui.split_compare.capture_generation;
+    let history_gen = st.history.generation();
+    let past_len = st.history.past_len();
 
     if let Some(cached) = ctx.data(|d| d.get_temp::<BeforeCache>(before_cache_id()))
         && cached.doc_id == doc_id
-        && cached.generation == capture_gen
+        && cached.history_gen == history_gen
+        && cached.past_len == past_len
     {
         return Some(cached.texture);
     }
 
-    // Prefer the original (index 0) snapshot when capture_gen == 0; if user clicked "Set Current as Before",
-    // use the current document state.
-    let source_doc: &nephpic_doc::Document = if capture_gen == 0 {
-        st.snapshots().first().map(|s| &*s.doc).unwrap_or(&*st.doc)
-    } else {
-        &*st.doc
-    };
-
-    // Compose a crisp texture (capped at 2048px longest side for instant responsiveness).
-    let max_side = source_doc.size.width.max(source_doc.size.height).clamp(1, 2048);
-    let rgba = nephpic_compose::thumbnail(source_doc, max_side);
+    let before_doc = first_history_doc(st);
+    let max_side = before_doc.size.width.max(before_doc.size.height).clamp(1, 2048);
+    let rgba = nephpic_compose::thumbnail(&before_doc, max_side);
     let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels);
-    let texture = ctx.load_texture(format!("split-compare-before-{doc_id:?}-{capture_gen}"), image, egui::TextureOptions::LINEAR);
+    let texture = ctx.load_texture(format!("split-compare-before-{doc_id:?}-{history_gen}-{past_len}"), image, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| {
-        d.insert_temp(before_cache_id(), BeforeCache { doc_id, generation: capture_gen, texture: texture.clone() });
+        d.insert_temp(before_cache_id(), BeforeCache { doc_id, history_gen, past_len, texture: texture.clone() });
     });
     Some(texture)
 }
 
-/// Options bar controls shown at the top of the window while Split Before & After is active.
-pub fn options_bar_ui(app: &mut NephpicApp, ui: &mut egui::Ui) {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("Split Before & After:").size(12.0).strong().color(t.text));
+/// Render a full-resolution RGBA buffer of the current Split Before & After view
+/// (combining History State #0 and the current active History state with the dividing line).
+fn compose_split_rgba(app: &NephpicApp) -> Result<(u32, u32, Vec<u8>), String> {
+    let st = app.session.active().ok_or_else(|| "No active document".to_string())?;
+    let w = st.doc.size.width.max(1);
+    let h = st.doc.size.height.max(1);
+    let max_dim = w.max(h);
 
-        for mode in [SplitCompareMode::LeftRight, SplitCompareMode::TopBottom, SplitCompareMode::Single] {
-            let selected = app.ui.split_compare.mode == mode;
-            let bg = if selected { t.primary_bg } else { t.field };
-            let fg = if selected { t.primary_text } else { t.text };
-            let btn = egui::Button::new(RichText::new(mode.label()).size(12.0).color(fg))
-                .fill(bg)
-                .stroke(Stroke::new(1.0, if selected { t.primary_bg } else { t.card_border }))
-                .corner_radius(CornerRadius::same(12));
-            if ui.add(btn).clicked() {
-                app.ui.split_compare.mode = mode;
+    let before_doc = first_history_doc(st);
+    let before_thumb = nephpic_compose::thumbnail(&before_doc, max_dim);
+    let after_thumb = nephpic_compose::thumbnail(&st.doc, max_dim);
+    let out_w = after_thumb.width;
+    let out_h = after_thumb.height;
+    let mut out = after_thumb.pixels.clone();
+
+    let mode = app.ui.split_compare.mode;
+    let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
+    let bw = before_thumb.width.max(1);
+    let bh = before_thumb.height.max(1);
+
+    match mode {
+        SplitCompareMode::Single => {
+            if app.ui.split_compare.single_show_before {
+                for y in 0..out_h {
+                    let sy = ((y as u64 * bh as u64) / out_h as u64).min((bh - 1) as u64) as u32;
+                    for x in 0..out_w {
+                        let sx = ((x as u64 * bw as u64) / out_w as u64).min((bw - 1) as u64) as u32;
+                        let dst = ((y * out_w + x) * 4) as usize;
+                        let src = ((sy * bw + sx) * 4) as usize;
+                        out[dst..dst + 4].copy_from_slice(&before_thumb.pixels[src..src + 4]);
+                    }
+                }
             }
         }
-
-        if app.ui.split_compare.mode == SplitCompareMode::Single {
-            ui.separator();
-            let label = if app.ui.split_compare.single_show_before { "Showing: Before (Click for After)" } else { "Showing: After (Click for Before)" };
-            let bg = if app.ui.split_compare.single_show_before { t.accent } else { t.field };
-            let fg = if app.ui.split_compare.single_show_before { Color32::WHITE } else { t.text };
-            if ui.add(egui::Button::new(RichText::new(label).size(12.0).color(fg)).fill(bg).corner_radius(CornerRadius::same(12))).clicked() {
-                app.ui.split_compare.single_show_before = !app.ui.split_compare.single_show_before;
+        SplitCompareMode::LeftRight => {
+            let split_x = ((out_w as f32) * ratio).round() as u32;
+            let line_half = (out_w / 600).max(1);
+            for y in 0..out_h {
+                let sy = ((y as u64 * bh as u64) / out_h as u64).min((bh - 1) as u64) as u32;
+                for x in 0..out_w {
+                    let dst = ((y * out_w + x) * 4) as usize;
+                    if x.abs_diff(split_x) <= line_half {
+                        out[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    } else if x < split_x {
+                        let sx = ((x as u64 * bw as u64) / out_w as u64).min((bw - 1) as u64) as u32;
+                        let src = ((sy * bw + sx) * 4) as usize;
+                        out[dst..dst + 4].copy_from_slice(&before_thumb.pixels[src..src + 4]);
+                    }
+                }
             }
         }
+        SplitCompareMode::TopBottom => {
+            let split_y = ((out_h as f32) * ratio).round() as u32;
+            let line_half = (out_h / 600).max(1);
+            for y in 0..out_h {
+                let sy = ((y as u64 * bh as u64) / out_h as u64).min((bh - 1) as u64) as u32;
+                for x in 0..out_w {
+                    let dst = ((y * out_w + x) * 4) as usize;
+                    if y.abs_diff(split_y) <= line_half {
+                        out[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    } else if y < split_y {
+                        let sx = ((x as u64 * bw as u64) / out_w as u64).min((bw - 1) as u64) as u32;
+                        let src = ((sy * bw + sx) * 4) as usize;
+                        out[dst..dst + 4].copy_from_slice(&before_thumb.pixels[src..src + 4]);
+                    }
+                }
+            }
+        }
+    }
 
-        ui.separator();
-        if ui
-            .add(egui::Button::new(RichText::new("Set Current as Before").size(11.5).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(10)))
-            .on_hover_text("Capture the current canvas as the new 'Before' reference")
-            .clicked()
-        {
-            app.ui.split_compare.capture_generation = app.ui.split_compare.capture_generation.wrapping_add(1).max(1);
-        }
-        if app.ui.split_compare.capture_generation > 0
-            && ui
-                .add(egui::Button::new(RichText::new("Reset to Original").size(11.5).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(10)))
-                .clicked()
-        {
-            app.ui.split_compare.capture_generation = 0;
-        }
-
-        ui.separator();
-        if ui
-            .add(egui::Button::new(RichText::new("✕ Close Compare").size(11.5).color(t.accent_text)).fill(t.accent_soft).corner_radius(CornerRadius::same(10)))
-            .clicked()
-        {
-            app.ui.split_compare.active = false;
-            app.ui.split_compare.dragging = false;
-        }
-    });
+    Ok((out_w, out_h, out))
 }
 
-/// Paint the Split Before & After overlay over the active document's canvas rect (`doc_rect` in screen space,
-/// clipped to `viewport_rect`) and handle full-line hover + drag interaction without blocking zoom/pan elsewhere.
+/// Save the current Split Before & After view as a new top raster layer with full Undo support.
+pub fn save_split_as_layer(app: &mut NephpicApp) -> Result<(), String> {
+    let (w, h, rgba) = compose_split_rgba(app)?;
+    let st = app.session.active_mut().ok_or_else(|| "No active document".to_string())?;
+    let before = Arc::clone(&st.doc);
+    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(w, h));
+    let surface = nephpic_raster::Surface::from_interleaved(nephpic_color::PixelFormat::RGBA8, rect, &rgba);
+    let doc = Arc::make_mut(st.doc_mut());
+    let mut layer = Layer::new("Before & After Split", nephpic_doc::LayerContent::Raster(surface));
+    layer.visible = true;
+    let id = layer.id;
+    doc.layers.push(layer);
+    st.set_active_layer(Some(id));
+    st.history.record("Save Before & After Layer", before, Default::default());
+    st.record_damage();
+    app.ui.status = "Saved Before & After comparison as a new layer.".to_string();
+    app.ui.status_error = false;
+    Ok(())
+}
+
+/// Save the current Split Before & After view as a PNG or JPEG image file.
+pub fn save_split_as_image(app: &mut NephpicApp) -> Result<(), String> {
+    let (w, h, rgba) = compose_split_rgba(app)?;
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file name with prompt \"Save Before & After Image\" default name \"before-after.png\")",
+            ])
+            .output()
+            .map_err(|e| format!("save dialog failed: {e}"))?;
+        if !out.status.success() {
+            return Ok(()); // user cancelled
+        }
+        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path_str.is_empty() {
+            return Ok(());
+        }
+        let path = std::path::PathBuf::from(&path_str);
+        let is_jpg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+        let image = nephpic_codecs::Image::from_u8(w, h, nephpic_codecs::ChannelLayout::Rgba, rgba)
+            .map_err(|e| format!("create image: {e}"))?;
+        let fmt = if is_jpg { nephpic_codecs::Format::Jpeg } else { nephpic_codecs::Format::Png };
+        let bytes = nephpic_codecs::encode(&image, fmt, &Default::default()).map_err(|e| format!("encode image: {e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("write file: {e}"))?;
+        app.ui.status = format!("Saved Before & After image to {}", path.display());
+        app.ui.status_error = false;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (w, h, rgba);
+        app.ui.status = "Use Save as Layer, then File > Export As on this platform.".to_string();
+    }
+    Ok(())
+}
+
+/// Options bar controls shown at the top of the window while Split Before & After is active.
+/// Dynamically compacts labels on narrow 13"/14" screens so nothing overlaps.
+pub fn options_bar_ui(app: &mut NephpicApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let t = crate::theme::Tokens::get(&ctx);
+    let compact = ctx.content_rect().width() < 1360.0;
+
+    let mut do_save_layer = false;
+    let mut do_save_image = false;
+
+    egui::ScrollArea::horizontal().id_salt("split_compare_options_scroll").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
+            if !compact {
+                ui.label(RichText::new("Before & After:").size(12.0).strong().color(t.text));
+            }
+
+            for mode in [SplitCompareMode::LeftRight, SplitCompareMode::TopBottom, SplitCompareMode::Single] {
+                let selected = app.ui.split_compare.mode == mode;
+                let bg = if selected { t.primary_bg } else { t.field };
+                let fg = if selected { t.primary_text } else { t.text };
+                let lbl = if compact {
+                    match mode {
+                        SplitCompareMode::LeftRight => "L/R",
+                        SplitCompareMode::TopBottom => "T/B",
+                        SplitCompareMode::Single => "Single",
+                    }
+                } else {
+                    mode.label()
+                };
+                let btn = egui::Button::new(RichText::new(lbl).size(11.5).color(fg))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, if selected { t.primary_bg } else { t.card_border }))
+                    .corner_radius(CornerRadius::same(10));
+                if ui.add(btn).on_hover_text(mode.label()).clicked() {
+                    app.ui.split_compare.mode = mode;
+                }
+            }
+
+            if app.ui.split_compare.mode == SplitCompareMode::Single {
+                ui.separator();
+                let label = if app.ui.split_compare.single_show_before { "Before" } else { "After" };
+                let bg = if app.ui.split_compare.single_show_before { t.accent } else { t.field };
+                let fg = if app.ui.split_compare.single_show_before { Color32::WHITE } else { t.text };
+                if ui
+                    .add(egui::Button::new(RichText::new(format!("Showing: {label}")).size(11.5).color(fg)).fill(bg).corner_radius(CornerRadius::same(10)))
+                    .on_hover_text("Toggle between first history (Before) and current history (After)")
+                    .clicked()
+                {
+                    app.ui.split_compare.single_show_before = !app.ui.split_compare.single_show_before;
+                }
+            }
+
+            ui.separator();
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(if compact { "+ Layer" } else { "Save as Layer" }).size(11.5).color(t.text))
+                        .fill(t.field)
+                        .stroke(Stroke::new(1.0, t.card_border))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text("Save this Before & After split screenshot as a new layer")
+                .clicked()
+            {
+                do_save_layer = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(if compact { "Save Image…" } else { "Save as Image…" }).size(11.5).color(t.text))
+                        .fill(t.field)
+                        .stroke(Stroke::new(1.0, t.card_border))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text("Export this Before & After split screenshot as PNG or JPEG")
+                .clicked()
+            {
+                do_save_image = true;
+            }
+
+            ui.separator();
+            if ui
+                .add(egui::Button::new(RichText::new("✕ Exit").size(11.5).color(t.accent_text)).fill(t.accent_soft).corner_radius(CornerRadius::same(10)))
+                .clicked()
+            {
+                app.ui.split_compare.active = false;
+                app.ui.split_compare.dragging = false;
+                app.ui.split_compare.hovering_divider = false;
+            }
+        });
+    });
+
+    if do_save_layer && let Err(e) = save_split_as_layer(app) {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
+    if do_save_image && let Err(e) = save_split_as_image(app) {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
+}
+
+/// Handle divider hover and drag BEFORE canvas tools run, so dragging the divider NEVER triggers
+/// Move, Marquee, Brush, or any other layer-editing tool underneath.
+pub fn handle_divider_input(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_rect: Rect, doc_rect: Rect) {
+    if !app.ui.split_compare.active || doc_rect.width() < 2.0 || doc_rect.height() < 2.0 {
+        app.ui.split_compare.dragging = false;
+        app.ui.split_compare.hovering_divider = false;
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    match app.ui.split_compare.mode {
+        SplitCompareMode::Single => {
+            app.ui.split_compare.dragging = false;
+            app.ui.split_compare.hovering_divider = false;
+        }
+        SplitCompareMode::LeftRight => {
+            let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
+            let split_x = egui::lerp(doc_rect.left()..=doc_rect.right(), ratio);
+            let line_top = doc_rect.top().max(viewport_rect.top());
+            let line_bot = doc_rect.bottom().min(viewport_rect.bottom());
+            let hit_rect = Rect::from_min_max(Pos2::new(split_x - 14.0, line_top), Pos2::new(split_x + 14.0, line_bot));
+            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_lr_divider"), Sense::click_and_drag());
+            let hovered = resp.hovered();
+            let dragged = resp.dragged() || (app.ui.split_compare.dragging && ctx.input(|i| i.pointer.primary_down()));
+            app.ui.split_compare.hovering_divider = hovered;
+            app.ui.split_compare.dragging = dragged;
+            if hovered || dragged {
+                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if dragged && let Some(pos) = ctx.pointer_interact_pos() {
+                app.ui.split_compare.split_ratio = ((pos.x - doc_rect.left()) / doc_rect.width()).clamp(0.0, 1.0);
+            }
+        }
+        SplitCompareMode::TopBottom => {
+            let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
+            let split_y = egui::lerp(doc_rect.top()..=doc_rect.bottom(), ratio);
+            let line_left = doc_rect.left().max(viewport_rect.left());
+            let line_right = doc_rect.right().min(viewport_rect.right());
+            let hit_rect = Rect::from_min_max(Pos2::new(line_left, split_y - 14.0), Pos2::new(line_right, split_y + 14.0));
+            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_tb_divider"), Sense::click_and_drag());
+            let hovered = resp.hovered();
+            let dragged = resp.dragged() || (app.ui.split_compare.dragging && ctx.input(|i| i.pointer.primary_down()));
+            app.ui.split_compare.hovering_divider = hovered;
+            app.ui.split_compare.dragging = dragged;
+            if hovered || dragged {
+                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if dragged && let Some(pos) = ctx.pointer_interact_pos() {
+                app.ui.split_compare.split_ratio = ((pos.y - doc_rect.top()) / doc_rect.height()).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Paint the Split Before & After overlay over the active document's canvas rect.
 pub fn paint_overlay(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_rect: Rect, doc_rect: Rect) {
     if !app.ui.split_compare.active || doc_rect.width() < 2.0 || doc_rect.height() < 2.0 {
         return;
@@ -189,40 +428,22 @@ pub fn paint_overlay(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_rect: Rec
         }
         SplitCompareMode::LeftRight => {
             let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
-            let split_x = egui::lerp(doc_rect.left()..=doc_rect.right(), ratio);
+            let line_x = egui::lerp(doc_rect.left()..=doc_rect.right(), ratio);
+            let line_top = doc_rect.top().max(viewport_rect.top());
+            let line_bot = doc_rect.bottom().min(viewport_rect.bottom());
 
-            // Paint Before image clipped to the left of split_x
-            let before_rect = Rect::from_min_max(doc_rect.min, Pos2::new(split_x, doc_rect.bottom()));
+            let before_rect = Rect::from_min_max(doc_rect.min, Pos2::new(line_x, doc_rect.bottom()));
             let before_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(ratio, 1.0));
             if before_rect.width() > 0.5 {
                 painter.image(before_tex.id(), before_rect, before_uv, Color32::WHITE);
             }
 
-            // Full-line hit zone (±10px along the entire dividing line inside the viewport)
-            let line_top = doc_rect.top().max(viewport_rect.top());
-            let line_bot = doc_rect.bottom().min(viewport_rect.bottom());
-            let hit_rect = Rect::from_min_max(Pos2::new(split_x - 10.0, line_top), Pos2::new(split_x + 10.0, line_bot));
-            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_lr_divider"), Sense::drag());
-
-            if resp.hovered() || resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
-            }
-            if resp.dragged() {
-                app.ui.split_compare.dragging = true;
-                if let Some(pos) = ctx.pointer_interact_pos() {
-                    app.ui.split_compare.split_ratio = ((pos.x - doc_rect.left()) / doc_rect.width()).clamp(0.0, 1.0);
-                }
-            } else {
-                app.ui.split_compare.dragging = false;
-            }
-
-            // Crisp divider line + subtle dark halo + center handle
-            let line_x = egui::lerp(doc_rect.left()..=doc_rect.right(), app.ui.split_compare.split_ratio);
             painter.line_segment([Pos2::new(line_x, line_top), Pos2::new(line_x, line_bot)], Stroke::new(4.0, Color32::from_black_alpha(110)));
             painter.line_segment([Pos2::new(line_x, line_top), Pos2::new(line_x, line_bot)], Stroke::new(2.0, Color32::WHITE));
 
             let handle_center = Pos2::new(line_x, (line_top + line_bot) * 0.5);
-            let handle_bg = if resp.hovered() || resp.dragged() { t.accent } else { Color32::from_rgb(20, 21, 24) };
+            let active_hl = app.ui.split_compare.hovering_divider || app.ui.split_compare.dragging;
+            let handle_bg = if active_hl { t.accent } else { Color32::from_rgb(20, 21, 24) };
             painter.circle_filled(handle_center, 15.0, handle_bg);
             painter.circle_stroke(handle_center, 15.0, Stroke::new(2.0, Color32::WHITE));
             painter.text(handle_center, egui::Align2::CENTER_CENTER, "↔", FontId::proportional(13.0), Color32::WHITE);
@@ -232,39 +453,22 @@ pub fn paint_overlay(app: &mut NephpicApp, ui: &mut egui::Ui, viewport_rect: Rec
         }
         SplitCompareMode::TopBottom => {
             let ratio = app.ui.split_compare.split_ratio.clamp(0.0, 1.0);
-            let split_y = egui::lerp(doc_rect.top()..=doc_rect.bottom(), ratio);
+            let line_y = egui::lerp(doc_rect.top()..=doc_rect.bottom(), ratio);
+            let line_left = doc_rect.left().max(viewport_rect.left());
+            let line_right = doc_rect.right().min(viewport_rect.right());
 
-            // Paint Before image clipped above split_y
-            let before_rect = Rect::from_min_max(doc_rect.min, Pos2::new(doc_rect.right(), split_y));
+            let before_rect = Rect::from_min_max(doc_rect.min, Pos2::new(doc_rect.right(), line_y));
             let before_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, ratio));
             if before_rect.height() > 0.5 {
                 painter.image(before_tex.id(), before_rect, before_uv, Color32::WHITE);
             }
 
-            // Full-line hit zone (±10px along the entire horizontal dividing line)
-            let line_left = doc_rect.left().max(viewport_rect.left());
-            let line_right = doc_rect.right().min(viewport_rect.right());
-            let hit_rect = Rect::from_min_max(Pos2::new(line_left, split_y - 10.0), Pos2::new(line_right, split_y + 10.0));
-            let resp = ui.interact(hit_rect, ui.scope_id().with("split_compare_tb_divider"), Sense::drag());
-
-            if resp.hovered() || resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            if resp.dragged() {
-                app.ui.split_compare.dragging = true;
-                if let Some(pos) = ctx.pointer_interact_pos() {
-                    app.ui.split_compare.split_ratio = ((pos.y - doc_rect.top()) / doc_rect.height()).clamp(0.0, 1.0);
-                }
-            } else {
-                app.ui.split_compare.dragging = false;
-            }
-
-            let line_y = egui::lerp(doc_rect.top()..=doc_rect.bottom(), app.ui.split_compare.split_ratio);
             painter.line_segment([Pos2::new(line_left, line_y), Pos2::new(line_right, line_y)], Stroke::new(4.0, Color32::from_black_alpha(110)));
             painter.line_segment([Pos2::new(line_left, line_y), Pos2::new(line_right, line_y)], Stroke::new(2.0, Color32::WHITE));
 
             let handle_center = Pos2::new((line_left + line_right) * 0.5, line_y);
-            let handle_bg = if resp.hovered() || resp.dragged() { t.accent } else { Color32::from_rgb(20, 21, 24) };
+            let active_hl = app.ui.split_compare.hovering_divider || app.ui.split_compare.dragging;
+            let handle_bg = if active_hl { t.accent } else { Color32::from_rgb(20, 21, 24) };
             painter.circle_filled(handle_center, 15.0, handle_bg);
             painter.circle_stroke(handle_center, 15.0, Stroke::new(2.0, Color32::WHITE));
             painter.text(handle_center, egui::Align2::CENTER_CENTER, "↕", FontId::proportional(13.0), Color32::WHITE);

@@ -221,7 +221,25 @@ pub fn canvas_view(
     }
     let flip = app.ui.view.flip_horizontal;
     let pass = document_display::CanvasPass { ctx: &ctx, host, doc: &doc, output, rect, ppp, flip, aspect };
+    // While Split Before & After is active, handle divider input FIRST and temporarily run the canvas
+    // in Hand mode so dragging the divider or canvas NEVER cuts, moves, or paints on any layer,
+    // while zoom and pan keep working smoothly!
+    let split_saved_tool = if active && app.ui.split_compare.active {
+        let cv = view.canvas_view(rect, ppp, flip, aspect);
+        let tl = cv.to_screen(craft::behavior::kurbo::Point::new(0.0, 0.0));
+        let br = cv.to_screen(craft::behavior::kurbo::Point::new(f64::from(doc.size.width), f64::from(doc.size.height)));
+        let doc_screen_rect = Rect::from_two_pos(tl, br);
+        crate::split_compare::handle_divider_input(app, ui, rect, doc_screen_rect);
+        let prev = app.ui.tool;
+        app.ui.tool = crate::state::Tool::Hand;
+        Some(prev)
+    } else {
+        None
+    };
     let shown = document_display::show(app, ui, &mut view, &pass);
+    if let Some(prev_tool) = split_saved_tool {
+        app.ui.tool = prev_tool;
+    }
     if active && app.ui.split_compare.active {
         let cv = view.canvas_view(rect, ppp, flip, aspect);
         let tl = cv.to_screen(craft::behavior::kurbo::Point::new(0.0, 0.0));

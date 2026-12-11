@@ -981,6 +981,17 @@ pub fn finish_object_selection(app: &mut NephpicApp, start: [f64; 2], end: [f64;
         mods,
         crate::tool_feedback::has_selection(app),
     ));
+    if w < 6.0 && h < 6.0 {
+        // Photoshop-style Tap-to-Select Object via macOS Vision per-instance segmentation.
+        #[cfg(target_os = "macos")]
+        if mode == "replace"
+            && let Ok(msg) = crate::macos_native::run_vision_select_object_at(app, end)
+        {
+            app.ui.status = msg;
+            app.ui.status_error = false;
+            return;
+        }
+    }
     if (w < 2.0 || h < 2.0) && app.ui.tool_options.object_finder {
         // Object Finder (#4087): the object under the click, as hovering highlighted it.
         // A click that finds nothing stays silent, as in the reference application (#12861):

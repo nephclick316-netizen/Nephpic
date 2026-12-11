@@ -5,7 +5,10 @@
 //!   background removal & OCR) with optional canvas vision and live step-by-step action log.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+
+static CONFIG_REVISION: AtomicU64 = AtomicU64::new(1);
 
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
@@ -64,6 +67,7 @@ pub fn save_config(cfg: &OpenRouterConfig) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
+    CONFIG_REVISION.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -94,6 +98,7 @@ pub struct NephclickAiState {
     pub settings_open: bool,
     pub config: OpenRouterConfig,
     pub config_loaded: bool,
+    pub config_revision: u64,
     pub show_key: bool,
     pub testing_key: bool,
     pub key_test_status: String,
@@ -114,6 +119,7 @@ impl Default for NephclickAiState {
             settings_open: false,
             config: OpenRouterConfig::default(),
             config_loaded: false,
+            config_revision: 0,
             show_key: false,
             testing_key: false,
             key_test_status: String::new(),
@@ -139,11 +145,36 @@ impl Default for NephclickAiState {
 
 impl NephclickAiState {
     pub fn ensure_loaded(&mut self) {
-        if !self.config_loaded {
+        let rev = CONFIG_REVISION.load(Ordering::Relaxed);
+        if !self.config_loaded || self.config_revision != rev {
             self.config = load_config();
             self.config_loaded = true;
+            self.config_revision = rev;
         }
     }
+}
+
+fn prefs_embedded_state_id() -> egui::Id {
+    egui::Id::unique("nephclick_ai_prefs_embedded_state")
+}
+
+/// Embedded OpenRouter AI settings card rendered directly inside `Edit > Preferences > AI Integrations`.
+pub fn openrouter_prefs_embedded_ui(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let t = crate::theme::Tokens::get(&ctx);
+    let mut state = ctx.data_mut(|d| d.get_temp::<NephclickAiState>(prefs_embedded_state_id()).unwrap_or_default());
+    state.ensure_loaded();
+
+    egui::Frame::NONE
+        .fill(t.card)
+        .stroke(Stroke::new(1.0, t.card_border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            openrouter_settings_ui(&mut state, ui);
+        });
+
+    ctx.data_mut(|d| d.insert_temp(prefs_embedded_state_id(), state));
 }
 
 /// Async result from OpenRouter key test.
@@ -355,10 +386,14 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
     let mut trigger_undo = false;
     let mut trigger_rmbg = false;
 
+    let screen = ctx.content_rect().size();
+    let win_w = 390.0_f32.min((screen.x - 40.0).max(300.0));
+    let win_h = 560.0_f32.min((screen.y - 80.0).max(380.0));
     egui::Window::new("✦ Nephclick AI Agent")
         .id(egui::Id::unique("nephclick_ai_agent_window"))
         .open(&mut open)
-        .default_size(Vec2::new(400.0, 600.0))
+        .default_size(Vec2::new(win_w, win_h))
+        .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(380.0)))
         .resizable(true)
         .frame(
             egui::Frame::NONE

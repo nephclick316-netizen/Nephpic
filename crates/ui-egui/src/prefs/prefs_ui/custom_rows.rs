@@ -147,6 +147,10 @@ impl CustomSettings<PrefPages> for PrefsCustom {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if page == AGENTS_PAGE {
+            crate::nephclick_ai::openrouter_prefs_embedded_ui(ui);
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
             craft::automation::ui::agents::AgentsPage::new(AGENTS_PAGE, draft, &self.agent_status).mcp_flag(self.mcp_flag).show(ui);
         }
         false

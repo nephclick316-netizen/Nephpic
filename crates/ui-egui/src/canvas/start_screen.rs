@@ -134,106 +134,114 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
 
     let mut pending_actions: Vec<StartAction> = Vec::new();
     let mut open_ai = false;
-    let mut open_palette = false;
     let mut open_prefs = false;
     let mut switch_theme: Option<crate::theme::AppTheme> = None;
 
     // Outer alabaster / obsidian canvas fill
     let full_rect = ui.available_rect_before_wrap();
+    let compact = full_rect.width() < 1360.0;
+    let very_narrow = full_rect.width() < 1020.0;
     ui.painter().rect_filled(full_rect, CornerRadius::ZERO, t.chrome);
 
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| {
+    let outer_pad_x = if very_narrow { 10 } else if compact { 14 } else { 20 };
+    let outer_pad_y = if compact { 12 } else { 16 };
+
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(outer_pad_x, outer_pad_y)).show(ui, |ui| {
         ui.horizontal_top(|ui| {
-            // ---- Left floating pill rail (reference design language) ----
-            let rail_w = 56.0;
+            // ---- Left floating pill rail (responsive for 13"/14"+ screens; no Color Palette here) ----
+            let rail_w = if compact { 48.0 } else { 56.0 };
+            let badge_sz = if compact { 34.0 } else { 40.0 };
             ui.allocate_ui_with_layout(Vec2::new(rail_w, ui.available_height()), Layout::top_down(Align::Center), |ui| {
                 // Brand badge circle in signature vermilion-orange
-                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                ui.painter().circle_filled(badge_rect.center(), 20.0, t.accent);
-                ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, "N", FontId::proportional(18.0), Color32::WHITE);
+                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(badge_sz), Sense::hover());
+                ui.painter().circle_filled(badge_rect.center(), badge_sz * 0.5, t.accent);
+                ui.painter().text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "N",
+                    FontId::proportional(if compact { 15.0 } else { 18.0 }),
+                    Color32::WHITE,
+                );
 
-                ui.add_space(14.0);
+                ui.add_space(if compact { 10.0 } else { 14.0 });
 
                 // Light / Dark floating pill switcher
                 egui::Frame::NONE
                     .fill(t.card)
                     .stroke(Stroke::new(1.0, t.card_border))
-                    .corner_radius(CornerRadius::same(24))
-                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(egui::Margin::symmetric(5, 5))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             let sun_bg = if !t.dark { t.primary_bg } else { Color32::TRANSPARENT };
                             let sun_fg = if !t.dark { t.primary_text } else { t.icon };
-                            if rail_circle_btn(ui, "☀", "Nephclick Light Mode", sun_bg, sun_fg) {
+                            if rail_circle_btn(ui, "☀", "Nephclick Light Mode", sun_bg, sun_fg, compact) {
                                 switch_theme = Some(crate::theme::AppTheme::nephclick_light());
                             }
                             ui.add_space(4.0);
                             let moon_bg = if t.dark { t.primary_bg } else { Color32::TRANSPARENT };
                             let moon_fg = if t.dark { t.primary_text } else { t.icon };
-                            if rail_circle_btn(ui, "☾", "Nephclick Dark Mode", moon_bg, moon_fg) {
+                            if rail_circle_btn(ui, "☾", "Nephclick Dark Mode", moon_bg, moon_fg, compact) {
                                 switch_theme = Some(crate::theme::AppTheme::nephclick_dark());
                             }
                         });
                     });
 
-                ui.add_space(14.0);
+                ui.add_space(if compact { 10.0 } else { 14.0 });
 
-                // Main vertical navigation pill
+                // Main vertical navigation pill (Color Palette lives under Window > Color Palette)
                 egui::Frame::NONE
                     .fill(t.card)
                     .stroke(Stroke::new(1.0, t.card_border))
-                    .corner_radius(CornerRadius::same(24))
-                    .inner_margin(egui::Margin::symmetric(6, 8))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(egui::Margin::symmetric(5, 6))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            let _ = rail_circle_btn(ui, "⌂", "Home", t.primary_bg, t.primary_text);
-                            ui.add_space(6.0);
-                            if rail_circle_btn(ui, "+", "New Document", Color32::TRANSPARENT, t.icon) {
+                            let _ = rail_circle_btn(ui, "⌂", "Home", t.primary_bg, t.primary_text, compact);
+                            ui.add_space(5.0);
+                            if rail_circle_btn(ui, "+", "New Document", Color32::TRANSPARENT, t.icon, compact) {
                                 pending_actions.push(StartAction::New);
                             }
-                            ui.add_space(6.0);
-                            if rail_circle_btn(ui, "📂", "Open File", Color32::TRANSPARENT, t.icon) {
+                            ui.add_space(5.0);
+                            if rail_circle_btn(ui, "📂", "Open File", Color32::TRANSPARENT, t.icon, compact) {
                                 pending_actions.push(StartAction::Open);
                             }
-                            ui.add_space(6.0);
-                            if rail_circle_btn(ui, "✦", "Nephclick AI Agent", t.accent_soft, t.accent) {
+                            ui.add_space(5.0);
+                            if rail_circle_btn(ui, "✦", "Nephclick AI Agent", t.accent_soft, t.accent, compact) {
                                 open_ai = true;
                             }
-                            ui.add_space(6.0);
-                            if rail_circle_btn(ui, "🎨", "Color Palette", Color32::TRANSPARENT, t.icon) {
-                                open_palette = true;
-                            }
-                            ui.add_space(6.0);
-                            if rail_circle_btn(ui, "⚙", "Preferences", Color32::TRANSPARENT, t.icon) {
+                            ui.add_space(5.0);
+                            if rail_circle_btn(ui, "⚙", "Preferences & OpenRouter AI Key", Color32::TRANSPARENT, t.icon, compact) {
                                 open_prefs = true;
                             }
                         });
                     });
             });
 
-            ui.add_space(20.0);
+            ui.add_space(if compact { 12.0 } else { 20.0 });
 
             // ---- Main content column ----
             ui.vertical(|ui| {
-                // Top floating pill navigation bar + search box
-                ui.horizontal(|ui| {
+                // Top floating pill navigation bar + search box (wraps cleanly on 13"/14" screens)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     egui::Frame::NONE
                         .fill(t.card)
                         .stroke(Stroke::new(1.0, t.card_border))
-                        .corner_radius(CornerRadius::same(24))
-                        .inner_margin(egui::Margin::symmetric(6, 5))
+                        .corner_radius(CornerRadius::same(22))
+                        .inner_margin(egui::Margin::symmetric(5, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 for tab in HomeTab::ALL {
                                     let active = state.active_tab == tab;
                                     let bg = if active { t.primary_bg } else { Color32::TRANSPARENT };
                                     let fg = if active { t.primary_text } else { t.text_dim };
-                                    let btn = egui::Button::new(RichText::new(tab.label()).size(13.0).color(fg))
+                                    let btn = egui::Button::new(RichText::new(tab.label()).size(if compact { 12.0 } else { 13.0 }).color(fg))
                                         .fill(bg)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(18))
-                                        .min_size(Vec2::new(0.0, 32.0));
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(Vec2::new(0.0, if compact { 28.0 } else { 32.0 }));
                                     if ui.add(btn).clicked() {
                                         state.active_tab = tab;
                                     }
@@ -241,64 +249,64 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
                             });
                         });
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui::Frame::NONE
-                            .fill(t.card)
-                            .stroke(Stroke::new(1.0, t.card_border))
-                            .corner_radius(CornerRadius::same(18))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.search)
-                                        .hint_text("Search files & folders…")
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(200.0),
-                                );
-                            });
-                    });
+                    egui::Frame::NONE
+                        .fill(t.card)
+                        .stroke(Stroke::new(1.0, t.card_border))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.search)
+                                    .hint_text("Search files & folders…")
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(if compact { 150.0 } else { 200.0 }),
+                            );
+                        });
                 });
 
-                ui.add_space(22.0);
+                ui.add_space(if compact { 14.0 } else { 20.0 });
 
-                // Hero greeting + quick actions row
-                ui.horizontal(|ui| {
+                // Hero greeting + quick actions (responsive wrap so buttons never overlap title on 13"/14")
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Welcome to Nephpic").size(28.0).strong().color(t.text));
+                        ui.label(RichText::new("Welcome to Nephpic").size(if compact { 22.0 } else { 28.0 }).strong().color(t.text));
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("Open a recent project, browse your local image folders, or prompt Nephclick AI.")
-                                .size(13.5)
+                            RichText::new("Open a recent project, browse local folders, or prompt Nephclick AI.")
+                                .size(if compact { 12.5 } else { 13.5 })
                                 .color(t.text_dim),
                         );
                     });
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let ai_btn = egui::Button::new(RichText::new("✦ Nephclick AI").size(13.5).strong().color(Color32::WHITE))
-                            .fill(t.accent)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let btn_h = if compact { 32.0 } else { 36.0 };
+                        let new_btn = egui::Button::new(RichText::new("+ New Document").size(if compact { 12.5 } else { 13.5 }).strong().color(t.primary_text))
+                            .fill(t.primary_bg)
                             .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::new(132.0, 38.0));
-                        if ui.add(ai_btn).clicked() {
-                            open_ai = true;
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(if compact { 118.0 } else { 138.0 }, btn_h));
+                        if ui.add(new_btn).clicked() {
+                            pending_actions.push(StartAction::New);
                         }
 
-                        let open_btn = egui::Button::new(RichText::new("Open File…").size(13.5).color(t.text))
+                        let open_btn = egui::Button::new(RichText::new("Open File…").size(if compact { 12.5 } else { 13.5 }).color(t.text))
                             .fill(t.card)
                             .stroke(Stroke::new(1.0, t.card_border))
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::new(112.0, 38.0));
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(if compact { 96.0 } else { 108.0 }, btn_h));
                         if ui.add(open_btn).clicked() {
                             pending_actions.push(StartAction::Open);
                         }
 
-                        let new_btn = egui::Button::new(RichText::new("+ New Document").size(13.5).strong().color(t.primary_text))
-                            .fill(t.primary_bg)
+                        let ai_btn = egui::Button::new(RichText::new("✦ Nephclick AI").size(if compact { 12.5 } else { 13.5 }).strong().color(Color32::WHITE))
+                            .fill(t.accent)
                             .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(20))
-                            .min_size(Vec2::new(142.0, 38.0));
-                        if ui.add(new_btn).clicked() {
-                            pending_actions.push(StartAction::New);
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(if compact { 114.0 } else { 128.0 }, btn_h));
+                        if ui.add(ai_btn).clicked() {
+                            open_ai = true;
                         }
                     });
                 });
@@ -429,13 +437,10 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
         app.set_theme(&ctx, theme);
     }
     if open_prefs {
-        crate::prefs_ui::open_preferences(app, "general");
+        crate::prefs_ui::open_preferences(app, "integrations");
     }
     if open_ai {
         app.ui.nephclick_ai.open = true;
-    }
-    if open_palette {
-        app.ui.color_palette.open = true;
     }
 
     for action in pending_actions {
@@ -579,17 +584,18 @@ fn render_card_grid(
     }
 }
 
-fn rail_circle_btn(ui: &mut egui::Ui, glyph: &str, tooltip: &str, bg: Color32, fg: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+fn rail_circle_btn(ui: &mut egui::Ui, glyph: &str, tooltip: &str, bg: Color32, fg: Color32, compact: bool) -> bool {
+    let sz = if compact { 32.0 } else { 36.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(sz), Sense::click());
     let fill = if resp.hovered() && bg == Color32::TRANSPARENT {
         crate::theme::Tokens::get(ui.ctx()).hover
     } else {
         bg
     };
     if fill != Color32::TRANSPARENT {
-        ui.painter().circle_filled(rect.center(), 18.0, fill);
+        ui.painter().circle_filled(rect.center(), sz * 0.5, fill);
     }
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), fg);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(if compact { 13.5 } else { 15.0 }), fg);
     resp.on_hover_text(tooltip).clicked()
 }
 

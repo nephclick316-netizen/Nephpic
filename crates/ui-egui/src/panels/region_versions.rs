@@ -75,7 +75,6 @@ fn options_bar_of(app: &NephpicApp, transform: Option<u64>) -> u64 {
         app.ui.split_compare.active,
         app.ui.split_compare.mode as u8,
         app.ui.split_compare.single_show_before,
-        app.ui.split_compare.capture_generation,
     );
     let gesture = (crate::canvas::tools::in_gesture(app), super::options_bar::selection::shift_adds(app), focus);
     let hidden = app.session.active().map(|st| (st.doc.id.0, app.ui.hidden_work_path.as_ref().map(|(id, _)| *id)));

@@ -87,6 +87,84 @@ case "remove-bg":
         exit(1)
     }
 
+case "select-object-at":
+    guard args.count >= 6 else {
+        fputs("usage: select-object-at <input.png> <nx> <ny> <output-mask.png>\n", stderr)
+        exit(2)
+    }
+    if #available(macOS 14.0, *) {
+        let inURL = URL(fileURLWithPath: args[2])
+        let nx = Double(args[3]) ?? 0.5
+        let ny = Double(args[4]) ?? 0.5
+        let outURL = URL(fileURLWithPath: args[5])
+        guard let ciImage = CIImage(contentsOf: inURL) else {
+            fputs("failed to load input image\n", stderr)
+            exit(1)
+        }
+        let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        do {
+            try handler.perform([request])
+            guard let result = request.results?.first else {
+                fputs("no foreground instances found\n", stderr)
+                exit(1)
+            }
+            let instBuf = result.instanceMask
+            CVPixelBufferLockBaseAddress(instBuf, .readOnly)
+            let w = CVPixelBufferGetWidth(instBuf)
+            let h = CVPixelBufferGetHeight(instBuf)
+            let bpr = CVPixelBufferGetBytesPerRow(instBuf)
+            var pickedId: Int = 0
+            if let base = CVPixelBufferGetBaseAddress(instBuf) {
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                // Vision CVPixelBuffer origin is top-left in memory (row 0 = top)
+                let cx = max(0, min(w - 1, Int(round(nx * Double(w - 1)))))
+                let cy = max(0, min(h - 1, Int(round(ny * Double(h - 1)))))
+                // Search tap point and small 5px neighborhood in case tap is right on an edge
+                outer: for r in 0...5 {
+                    for dy in -r...r {
+                        for dx in -r...r {
+                            let sx = cx + dx
+                            let sy = cy + dy
+                            if sx >= 0 && sx < w && sy >= 0 && sy < h {
+                                let v = Int(ptr[sy * bpr + sx])
+                                if v > 0 {
+                                    pickedId = v
+                                    break outer
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(instBuf, .readOnly)
+            guard pickedId > 0 else {
+                fputs("no foreground object at tapped point\n", stderr)
+                exit(3)
+            }
+            let maskBuf = try result.generateScaledMaskForImage(forInstances: IndexSet(integer: pickedId), from: handler)
+            let maskCI = CIImage(cvPixelBuffer: maskBuf)
+            let ctx = CIContext(options: nil)
+            guard let cgMask = ctx.createCGImage(maskCI, from: maskCI.extent) else {
+                fputs("failed to render object mask\n", stderr)
+                exit(1)
+            }
+            let rep = NSBitmapImageRep(cgImage: cgMask)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                fputs("failed to encode mask PNG\n", stderr)
+                exit(1)
+            }
+            try png.write(to: outURL)
+            exit(0)
+        } catch {
+            fputs("vision object error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    } else {
+        fputs("select-object-at requires macOS 14.0+\n", stderr)
+        exit(1)
+    }
+
 case "ocr":
     guard args.count >= 3 else {
         fputs("usage: ocr <input.png>\n", stderr)
@@ -162,11 +240,11 @@ pub fn ensure_helper() -> Result<PathBuf, String> {
         .join(".cache")
         .join("nephpic");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("create cache dir: {e}"))?;
-    let bin_path = cache_dir.join("nephpic-macos-helper-v1");
+    let bin_path = cache_dir.join("nephpic-macos-helper-v2");
     if bin_path.is_file() {
         return Ok(bin_path);
     }
-    let swift_path = cache_dir.join("nephpic-macos-helper-v1.swift");
+    let swift_path = cache_dir.join("nephpic-macos-helper-v2.swift");
     std::fs::write(&swift_path, MACOS_HELPER_SWIFT).map_err(|e| format!("write helper source: {e}"))?;
     let out = std::process::Command::new("swiftc")
         .args(["-O", "-framework", "AppKit", "-framework", "Vision", "-framework", "CoreImage"])
@@ -333,4 +411,96 @@ pub fn run_instant_remove_background(app: &mut crate::NephpicApp) -> Result<Stri
     }
     st.record_damage();
     Ok("Background removed with macOS Vision and applied as a non-destructive Layer Mask.".to_string())
+}
+
+/// Run Apple Vision per-instance object selection at normalized document coordinates `(nx, ny)`.
+#[cfg(target_os = "macos")]
+pub fn select_object_at_blocking(input_png: &[u8], nx: f64, ny: f64) -> Result<Vec<u8>, String> {
+    let helper = ensure_helper()?;
+    let tmp = std::env::temp_dir().join(format!("nephpic-selobj-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("temp dir: {e}"))?;
+    let in_path = tmp.join("in.png");
+    let out_path = tmp.join("mask.png");
+    std::fs::write(&in_path, input_png).map_err(|e| format!("write input png: {e}"))?;
+    let out = std::process::Command::new(helper)
+        .arg("select-object-at")
+        .arg(&in_path)
+        .arg(format!("{:.6}", nx.clamp(0.0, 1.0)))
+        .arg(format!("{:.6}", ny.clamp(0.0, 1.0)))
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("failed to run Vision object selection: {e}"))?;
+    let res = if out.status.success() {
+        std::fs::read(&out_path).map_err(|e| format!("read mask png: {e}"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    };
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+    res
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn select_object_at_blocking(_input_png: &[u8], _nx: f64, _ny: f64) -> Result<Vec<u8>, String> {
+    Err("Vision object selection is available on macOS 14+".to_string())
+}
+
+/// Decode a grayscale Vision mask PNG and apply it as the active document's selection with full Undo support.
+fn apply_mask_png_as_selection(app: &mut crate::NephpicApp, mask_png: &[u8], history_label: &str) -> Result<String, String> {
+    let decoded = nephpic_codecs::decode(mask_png).map_err(|e| format!("decode mask: {e}"))?;
+    let rgba = decoded.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
+    let mw = rgba.width();
+    let mh = rgba.height();
+    let mask_rgba = rgba.data();
+
+    let st = app.session.active_mut().ok_or_else(|| "No active document".to_string())?;
+    let doc_w = st.doc.size.width;
+    let doc_h = st.doc.size.height;
+
+    let mut alpha = vec![0u8; (doc_w as usize) * (doc_h as usize)];
+    let mut non_zero = 0usize;
+    for y in 0..doc_h {
+        let sy = ((y as f64 + 0.5) * (mh as f64) / (doc_h as f64)).clamp(0.0, (mh.saturating_sub(1)) as f64) as u32;
+        for x in 0..doc_w {
+            let sx = ((x as f64 + 0.5) * (mw as f64) / (doc_w as f64)).clamp(0.0, (mw.saturating_sub(1)) as f64) as u32;
+            let idx = ((sy * mw + sx) * 4) as usize;
+            let lum = mask_rgba.get(idx).copied().unwrap_or(0);
+            if lum > 12 {
+                non_zero += 1;
+            }
+            alpha[(y * doc_w + x) as usize] = lum;
+        }
+    }
+    if non_zero == 0 {
+        return Err("No subject pixels detected".to_string());
+    }
+
+    let before = std::sync::Arc::clone(&st.doc);
+    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(doc_w, doc_h));
+    let surface = nephpic_raster::Surface::from_interleaved(nephpic_color::PixelFormat::GRAY8, rect, &alpha);
+    let doc = std::sync::Arc::make_mut(st.doc_mut());
+    doc.selection = Some(surface);
+    st.history.record(history_label, before, Default::default());
+    st.record_damage();
+    Ok(format!("{history_label} ({non_zero} px selected)"))
+}
+
+/// High-precision Select Subject powered by Apple Vision (`VNGenerateForegroundInstanceMaskRequest`).
+pub fn run_vision_select_subject(app: &mut crate::NephpicApp) -> Result<String, String> {
+    let (png_bytes, _, _) = active_doc_png_bytes(app, 2048)?;
+    let mask_png = remove_background_blocking(&png_bytes)?;
+    apply_mask_png_as_selection(app, &mask_png, "Select Subject (macOS Vision)")
+}
+
+/// Photoshop-style Tap-to-Select Object powered by Apple Vision per-instance segmentation.
+pub fn run_vision_select_object_at(app: &mut crate::NephpicApp, doc_pt: [f64; 2]) -> Result<String, String> {
+    let (doc_w, doc_h) = {
+        let st = app.session.active().ok_or_else(|| "No active document".to_string())?;
+        (st.doc.size.width.max(1) as f64, st.doc.size.height.max(1) as f64)
+    };
+    let nx = (doc_pt[0] / doc_w).clamp(0.0, 1.0);
+    let ny = (doc_pt[1] / doc_h).clamp(0.0, 1.0);
+    let (png_bytes, _, _) = active_doc_png_bytes(app, 2048)?;
+    let mask_png = select_object_at_blocking(&png_bytes, nx, ny)?;
+    apply_mask_png_as_selection(app, &mask_png, "Select Object (macOS Vision)")
 }

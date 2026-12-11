@@ -358,6 +358,12 @@ fn select_and_mask(app: &NephpicApp, ui: &mut egui::Ui) {
 pub(crate) fn select_subject(app: &mut NephpicApp, ui: &mut egui::Ui, empty: &str) {
     let compact = app.session.prefs().workspace.narrow_options_bar();
     if crate::option_cells::action(ui, label("Select Subject"), IconId::new("object_select"), true, compact).clicked() {
+        #[cfg(target_os = "macos")]
+        if let Ok(msg) = crate::macos_native::run_vision_select_subject(app) {
+            app.ui.status = msg;
+            app.ui.status_error = false;
+            return;
+        }
         let result = app.run("select.subject", serde_json::json!({}));
         crate::retouch_ui::report_smart_result(app, result, empty);
     }

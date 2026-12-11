@@ -519,13 +519,8 @@ pub fn open(app: &mut NephpicApp, select: Option<&str>) -> Option<DialogId> {
     }
     let mut draft = LayerStyleDraft::new(draft_of(&layer, light, mode));
     match select {
-        None => {
-            if let Some(first) = draft.style.effects.first() {
-                draft.page = LayerStylePage::Effect(first.id);
-            }
-        }
+        None | Some(BLENDING) => draft.page = LayerStylePage::Blending,
         Some(STYLES_PAGE) => draft.page = LayerStylePage::Styles,
-        Some(BLENDING) => draft.page = LayerStylePage::Blending,
         Some(key) => {
             if let Some(kind) = EffectKind::from_key(key) {
                 match specs.iter().find(|s| s.kind == kind) {
@@ -539,7 +534,8 @@ pub fn open(app: &mut NephpicApp, select: Option<&str>) -> Option<DialogId> {
     }
     let channels = channel_names(mode).into_iter().map(String::from).collect();
     let ctx = app.ctx().clone();
-    let hosted = HostedLayerStyle::new(tl!("Layer Style").to_string(), draft, channels)
+    let title = format!("{} — {}", tl!("Layer Style"), layer.name);
+    let hosted = HostedLayerStyle::new(title, draft, channels)
         .specs(specs)
         .blend_keys(keys)
         .blend_modes(blend_modes(&layer))
