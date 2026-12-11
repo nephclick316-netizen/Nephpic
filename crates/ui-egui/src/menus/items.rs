@@ -35,6 +35,16 @@ pub fn is_live(id: &str) -> bool {
         || crate::view_cmds::handles(id)
         || crate::shortcut_dispatch::is_bridged(id)
         || crate::workspace_ui::handles(id)
+        || matches!(
+            id,
+            "edit.preferences.openrouter"
+                | "view.splitBeforeAfter"
+                | "window.nephclickAi"
+                | "window.colorPalette"
+                | "layer.removeBackgroundVision"
+                | "filter.rawDeveloperStudio"
+                | "window.gradientEditor"
+        )
 }
 
 /// Commands outside the catalogue that belong right after a catalogue item: `(id, after)`.

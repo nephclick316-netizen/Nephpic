@@ -243,6 +243,12 @@ pub struct UiState {
     /// Nephclick AI Agent & OpenRouter configuration state.
     #[serde(skip)]
     pub nephclick_ai: crate::nephclick_ai::NephclickAiState,
+    /// Photoshop-style Gradient Editor modal state.
+    #[serde(skip)]
+    pub gradient_editor: crate::gradient_editor::GradientEditorState,
+    /// Full RAW Developer Studio (Camera Raw) state.
+    #[serde(skip)]
+    pub raw_developer: crate::raw_developer::RawDeveloperState,
     /// The tools used so far, most recent first and each one once. The first tool of a shortcut
     /// group (the tools sharing a key, [`Tool::key`]) is the one its key brings back, and the first
     /// tool of a toolbar slot is the one the slot shows, as in Photoshop (#2608, #3569). One list
@@ -605,6 +611,8 @@ impl Default for UiState {
             split_compare: Default::default(),
             color_palette: Default::default(),
             nephclick_ai: Default::default(),
+            gradient_editor: Default::default(),
+            raw_developer: Default::default(),
             group_tools: Vec::new(),
             spring: None,
             recent_files: Default::default(),

@@ -2238,10 +2238,18 @@ pub fn entries(app: &NephpicApp, menu: &CanvasToolMenu) -> Vec<Entry<String>> {
         MenuKind::BrushMode { plain } => Some(crate::brush_mode_menu::entries(app, menu.tool, *plain)),
         _ => None,
     };
-    if let Some(rows) = own {
-        return if here { rows } else { rows.into_iter().map(|e| e.enabled(false)).collect() };
+    if let Some(mut rows) = own {
+        let mut with_ai = vec![
+            Entry::new("nephclick.contextEdit".to_string(), "✦ Edit with Nephclick AI…").enabled(here),
+            Entry::separator(),
+        ];
+        with_ai.extend(if here { rows } else { rows.drain(..).map(|e| e.enabled(false)).collect() });
+        return with_ai;
     }
-    let mut out = Vec::new();
+    let mut out = vec![
+        Entry::new("nephclick.contextEdit".to_string(), "✦ Edit with Nephclick AI…").enabled(here),
+        Entry::separator(),
+    ];
     let spelling = spelling_rows(menu);
     for (label, command) in &spelling {
         let text = if spelling_label_is_ui(command) { tl!(label).to_string() } else { label.clone() };
@@ -2392,7 +2400,12 @@ pub(crate) fn run(
             .open(Bind::bound(&mut open))
             .pick(ui, &list);
         if let Some(command) = shown.picked {
-            choose(app, &ui.ctx().clone(), &command);
+            if command == "nephclick.contextEdit" {
+                app.ui.canvas_tool_menu = None;
+                app.ui.nephclick_ai.open_inline_bar([menu.pos[0], menu.pos[1]]);
+            } else {
+                choose(app, &ui.ctx().clone(), &command);
+            }
         } else if !open || shown.closed.is_some() {
             app.ui.canvas_tool_menu = None;
         }

@@ -794,6 +794,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Window"], "---", None, "---"),
     (&["Window"], "Nephclick AI Agent", None, "window.nephclickAi"),
     (&["Window"], "Color Palette", None, "window.colorPalette"),
+    (&["Window"], "Gradient Editor", None, "window.gradientEditor"),
     (&["Window"], "Actions", Some("Alt+F9"), "window.panel.actions"),
     (&["Window"], "Adjustments", None, "window.panel.adjustments"),
     (&["Window"], "Brush Settings", Some("F5"), "window.panel.brushSettings"),

@@ -468,6 +468,9 @@ fn show(kind: &str, setup: &EditorSetup, ui: &mut Ui, value: &mut AdjustValue, c
         }
         ("gradientMap", AdjustValue::GradientMap { value }) => {
             let GradientMapOutput { event, color_requested, import, .. } = GradientMapEditor::new("Gradient Map", &*value).presets(&setup.gradients).show(ui);
+            if ui.button("Open Full Gradient Editor…").on_hover_text("Edit color & opacity stops, smoothness, and categorized presets").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("nephclick_open_gradient_editor_req"), true));
+            }
             let mut edit = EditEvents::new();
             if let Some(event) = event {
                 // The editor reports the edit; it does not write the value.

@@ -117,7 +117,7 @@ pub fn is_enabled(app: &NephpicApp, id: &str) -> bool {
     }
     match id {
         "window.panel.activate" | "window.panel.layout" | "ui.dock" => true,
-        "edit.preferences.openrouter" | "window.nephclickAi" | "window.colorPalette" => true,
+        "edit.preferences.openrouter" | "window.nephclickAi" | "window.colorPalette" | "window.gradientEditor" | "filter.rawDeveloperStudio" => true,
         "view.splitBeforeAfter" | "layer.removeBackgroundVision" => app.session.active().is_some(),
         "window.panel.group"
         | "window.panel.move"

@@ -20,9 +20,17 @@ pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4";
 
 pub const PRESET_MODELS: &[(&str, &str)] = &[
     ("Claude Sonnet 4 (Recommended · Vision)", "anthropic/claude-sonnet-4"),
+    ("Claude Opus 4 (Deep Reasoning · Vision)", "anthropic/claude-opus-4"),
+    ("Claude 3.7 Sonnet (Vision)", "anthropic/claude-3.7-sonnet"),
     ("Gemini 2.5 Pro (Vision)", "google/gemini-2.5-pro"),
     ("Gemini 2.5 Flash (Fast · Vision)", "google/gemini-2.5-flash"),
     ("GPT-4o (Vision)", "openai/gpt-4o"),
+    ("GPT-4.1 (Coding & Tools · Vision)", "openai/gpt-4.1"),
+    ("OpenAI o3 (Reasoning · Vision)", "openai/o3"),
+    ("Qwen 2.5 VL 72B (Open Vision)", "qwen/qwen2.5-vl-72b-instruct"),
+    ("Llama 4 Maverick (Open Vision)", "meta-llama/llama-4-maverick"),
+    ("DeepSeek R1 (Reasoning)", "deepseek/deepseek-r1"),
+    ("Mistral Large 2", "mistralai/mistral-large-2411"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +118,14 @@ pub struct NephclickAiState {
     pub api_messages: Vec<Value>,
     pub presets: Vec<SavedAiPreset>,
     pub steps_taken_this_turn: usize,
+    /// Inline contextual prompt bar opened via right-click "Edit with Nephclick AI…".
+    pub inline_bar_open: bool,
+    pub inline_bar_pos: [f32; 2],
+    pub inline_prompt: String,
+    /// Live-fetched OpenRouter model catalog + search filter.
+    pub fetched_models: Vec<String>,
+    pub fetching_models: bool,
+    pub model_filter: String,
 }
 
 impl Default for NephclickAiState {
@@ -139,11 +155,23 @@ impl Default for NephclickAiState {
                 SavedAiPreset { name: "Extract Text (OCR)".to_string(), prompt: "Extract all text from this image using macOS Vision OCR".to_string() },
             ],
             steps_taken_this_turn: 0,
+            inline_bar_open: false,
+            inline_bar_pos: [260.0, 180.0],
+            inline_prompt: String::new(),
+            fetched_models: Vec::new(),
+            fetching_models: false,
+            model_filter: String::new(),
         }
     }
 }
 
 impl NephclickAiState {
+    pub fn open_inline_bar(&mut self, pos: [f32; 2]) {
+        self.ensure_loaded();
+        self.inline_bar_open = true;
+        self.inline_bar_pos = pos;
+        self.inline_prompt.clear();
+    }
     pub fn ensure_loaded(&mut self) {
         let rev = CONFIG_REVISION.load(Ordering::Relaxed);
         if !self.config_loaded || self.config_revision != rev {
@@ -257,16 +285,84 @@ fn poll_key_test(ctx: &egui::Context, state: &mut NephclickAiState) {
     }
 }
 
+/// Async result from fetching the live OpenRouter model catalog.
+#[derive(Clone)]
+struct ModelsFetchSlot(Arc<Mutex<Option<mpsc::Receiver<Result<Vec<String>, String>>>>>);
+
+fn models_fetch_slot_id() -> egui::Id {
+    egui::Id::unique("nephclick_ai_models_fetch_slot")
+}
+
+pub fn start_fetch_openrouter_models(ctx: &egui::Context, state: &mut NephclickAiState) {
+    let key = state.config.api_key.trim().to_string();
+    let (tx, rx) = mpsc::channel();
+    let ctx_wake = ctx.clone();
+    std::thread::spawn(move || {
+        let res = curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| {
+            let mut ids: Vec<String> = v
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ids.sort();
+            ids
+        });
+        let _ = tx.send(res);
+        ctx_wake.request_repaint();
+    });
+    ctx.data_mut(|d| d.insert_temp(models_fetch_slot_id(), ModelsFetchSlot(Arc::new(Mutex::new(Some(rx))))));
+    state.fetching_models = true;
+}
+
+fn poll_models_fetch(ctx: &egui::Context, state: &mut NephclickAiState) {
+    if !state.fetching_models {
+        return;
+    }
+    let Some(slot) = ctx.data(|d| d.get_temp::<ModelsFetchSlot>(models_fetch_slot_id())) else {
+        state.fetching_models = false;
+        return;
+    };
+    let Ok(mut guard) = slot.0.lock() else { return };
+    if let Some(rx) = guard.as_ref() {
+        match rx.try_recv() {
+            Ok(Ok(ids)) => {
+                let n = ids.len();
+                state.fetched_models = ids;
+                state.fetching_models = false;
+                state.key_test_ok = Some(true);
+                state.key_test_status = format!("Loaded {n} models from OpenRouter.");
+                *guard = None;
+            }
+            Ok(Err(e)) => {
+                state.fetching_models = false;
+                state.key_test_ok = Some(false);
+                state.key_test_status = format!("Could not fetch models: {e}");
+                *guard = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.fetching_models = false;
+                *guard = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
 /// Reusable OpenRouter Preferences UI (shown in `Edit > Preferences > AI (OpenRouter)` AND in the standalone settings window).
 pub fn openrouter_settings_ui(state: &mut NephclickAiState, ui: &mut egui::Ui) {
     state.ensure_loaded();
     let ctx = ui.ctx().clone();
     poll_key_test(&ctx, state);
+    poll_models_fetch(&ctx, state);
     let t = crate::theme::Tokens::get(&ctx);
 
     ui.label(RichText::new("OpenRouter AI Configuration").size(16.0).strong().color(t.text));
     ui.label(
-        RichText::new("Nephclick AI uses your OpenRouter API key to understand prompts and directly operate tools & commands inside Nephpic.")
+        RichText::new("Nephclick AI uses your OpenRouter API key to access Claude, Gemini, GPT-4o/4.1, Qwen, Llama, DeepSeek, and 300+ models directly inside Nephpic.")
             .size(12.0)
             .color(t.text_dim),
     );
@@ -278,7 +374,7 @@ pub fn openrouter_settings_ui(state: &mut NephclickAiState, ui: &mut egui::Ui) {
             egui::TextEdit::singleline(&mut state.config.api_key)
                 .password(!state.show_key)
                 .hint_text("sk-or-v1-…")
-                .desired_width(300.0),
+                .desired_width(290.0),
         );
         if ui.button(if state.show_key { "Hide" } else { "Show" }).clicked() {
             state.show_key = !state.show_key;
@@ -287,14 +383,34 @@ pub fn openrouter_settings_ui(state: &mut NephclickAiState, ui: &mut egui::Ui) {
 
     ui.add_space(10.0);
 
-    ui.label(RichText::new("AI Model (OpenRouter Model ID)").size(12.5).strong().color(t.text));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("AI Model (OpenRouter Model ID)").size(12.5).strong().color(t.text));
+        let fetch_lbl = if state.fetching_models { "Loading…" } else { "↻ Fetch All Models" };
+        if ui.add_enabled(!state.fetching_models, egui::Button::new(RichText::new(fetch_lbl).size(11.0))).clicked() {
+            start_fetch_openrouter_models(&ctx, state);
+        }
+    });
     egui::ComboBox::from_id_salt("openrouter_model_preset")
         .selected_text(&state.config.model)
         .width(340.0)
         .show_ui(ui, |ui| {
+            ui.label(RichText::new("Popular Models").size(11.0).strong().color(t.text_dim));
             for (label, id) in PRESET_MODELS {
                 if ui.selectable_label(state.config.model == *id, *label).clicked() {
                     state.config.model = (*id).to_string();
+                }
+            }
+            if !state.fetched_models.is_empty() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Filter:").size(11.0).color(t.text_dim));
+                    ui.add(egui::TextEdit::singleline(&mut state.model_filter).desired_width(200.0));
+                });
+                let q = state.model_filter.trim().to_ascii_lowercase();
+                for id in state.fetched_models.iter().filter(|m| q.is_empty() || m.to_ascii_lowercase().contains(&q)).take(80) {
+                    if ui.selectable_label(state.config.model == *id, id).clicked() {
+                        state.config.model = id.clone();
+                    }
                 }
             }
         });
@@ -358,8 +474,9 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
         egui::Window::new("AI Preferences (OpenRouter)")
             .id(egui::Id::unique("nephclick_ai_openrouter_prefs_window"))
             .open(&mut open)
-            .default_size(Vec2::new(430.0, 310.0))
-            .resizable(false)
+            .movable(true)
+            .resizable(true)
+            .auto_sized()
             .frame(
                 egui::Frame::NONE
                     .fill(t.card)
@@ -375,6 +492,9 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
 
     // 2. Poll any in-flight OpenRouter response and execute returned tool calls on `app`!
     poll_agent_response(app, ctx);
+
+    // 2b. Floating Inline Prompt Bar (right-click "Edit with Nephclick AI…" on canvas)
+    show_inline_prompt_bar(app, ctx);
 
     if !app.ui.nephclick_ai.open {
         return;
@@ -392,6 +512,8 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
     egui::Window::new("✦ Nephclick AI Agent")
         .id(egui::Id::unique("nephclick_ai_agent_window"))
         .open(&mut open)
+        .movable(true)
+        .resizable(true)
         .default_size(Vec2::new(win_w, win_h))
         .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(380.0)))
         .resizable(true)
@@ -403,24 +525,56 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::same(14)),
         )
         .show(ctx, |ui| {
-            // Top bar: API status + Settings + Quick Remove BG + Undo
-            ui.horizontal(|ui| {
+            // Top bar: API status + Model Switcher + Settings + Quick Remove BG + Undo
+            ui.horizontal_wrapped(|ui| {
                 let has_key = !app.ui.nephclick_ai.config.api_key.trim().is_empty();
-                let badge_text = if has_key { "● OpenRouter Ready" } else { "○ Set API Key" };
+                let badge_text = if has_key { "● Ready" } else { "○ Set Key" };
                 let badge_col = if has_key { Color32::from_rgb(34, 154, 78) } else { t.accent_text };
                 if ui.add(egui::Button::new(RichText::new(badge_text).size(11.5).strong().color(badge_col)).frame(false)).clicked() {
-                    app.ui.nephclick_ai.settings_open = true;
+                    crate::prefs_ui::open_preferences(app, "integrations");
+                }
+
+                // Quick Model Switcher right inside the AI panel
+                let short_model = app
+                    .ui
+                    .nephclick_ai
+                    .config
+                    .model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&app.ui.nephclick_ai.config.model)
+                    .to_string();
+                let mut changed_model = false;
+                egui::ComboBox::from_id_salt("nephclick_ai_quick_model")
+                    .selected_text(RichText::new(short_model).size(11.0))
+                    .width(125.0)
+                    .show_ui(ui, |ui| {
+                        for (label, id) in PRESET_MODELS {
+                            if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, *label).clicked() {
+                                app.ui.nephclick_ai.config.model = (*id).to_string();
+                                changed_model = true;
+                            }
+                        }
+                        for id in app.ui.nephclick_ai.fetched_models.iter().take(40) {
+                            if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, id).clicked() {
+                                app.ui.nephclick_ai.config.model = id.clone();
+                                changed_model = true;
+                            }
+                        }
+                    });
+                if changed_model {
+                    let _ = save_config(&app.ui.nephclick_ai.config);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("⚙ Key").size(11.5).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).clicked() {
-                        app.ui.nephclick_ai.settings_open = true;
+                    if ui.add(egui::Button::new(RichText::new("⚙").size(12.0).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).on_hover_text("OpenRouter AI Settings").clicked() {
+                        crate::prefs_ui::open_preferences(app, "integrations");
                     }
-                    if ui.add(egui::Button::new(RichText::new("↶ Undo").size(11.5).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("↶").size(12.0).color(t.text_dim)).fill(t.field).corner_radius(CornerRadius::same(8))).on_hover_text("Undo last step").clicked() {
                         trigger_undo = true;
                     }
                     if ui
-                        .add(egui::Button::new(RichText::new("✂ Remove BG").size(11.5).color(t.accent_text)).fill(t.accent_soft).corner_radius(CornerRadius::same(8)))
+                        .add(egui::Button::new(RichText::new("✂ BG").size(11.0).color(t.accent_text)).fill(t.accent_soft).corner_radius(CornerRadius::same(8)))
                         .on_hover_text("Instant on-device macOS Vision background removal")
                         .clicked()
                     {
@@ -916,4 +1070,100 @@ fn base64_encode(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+/// Floating inline prompt bar opened from the canvas right-click menu ("✦ Edit with Nephclick AI…").
+/// Targets the active selection (if any) or the currently selected layer.
+fn show_inline_prompt_bar(app: &mut NephpicApp, ctx: &egui::Context) {
+    if !app.ui.nephclick_ai.inline_bar_open {
+        return;
+    }
+    let t = crate::theme::Tokens::get(ctx);
+    let screen = ctx.content_rect();
+    let pos = egui::pos2(
+        app.ui.nephclick_ai.inline_bar_pos[0].clamp(screen.left() + 16.0, (screen.right() - 420.0).max(screen.left() + 16.0)),
+        app.ui.nephclick_ai.inline_bar_pos[1].clamp(screen.top() + 48.0, (screen.bottom() - 140.0).max(screen.top() + 48.0)),
+    );
+
+    let target_label = app
+        .session
+        .active()
+        .map(|st| {
+            let has_sel = st.doc.selection.is_some();
+            let layer_name = st
+                .active_layer()
+                .and_then(|id| st.doc.layer(id))
+                .map(|l| l.name.as_str())
+                .unwrap_or("Layer");
+            if has_sel {
+                format!("✦ Editing Active Selection on \"{layer_name}\"")
+            } else {
+                format!("✦ Editing Selected Layer: \"{layer_name}\"")
+            }
+        })
+        .unwrap_or_else(|| "✦ Edit with Nephclick AI".to_string());
+
+    let mut open = app.ui.nephclick_ai.inline_bar_open;
+    let mut run_prompt: Option<String> = None;
+
+    egui::Window::new(&target_label)
+        .id(egui::Id::unique("nephclick_inline_context_bar"))
+        .open(&mut open)
+        .default_pos(pos)
+        .movable(true)
+        .resizable(true)
+        .auto_sized()
+        .frame(
+            egui::Frame::NONE
+                .fill(t.card)
+                .stroke(Stroke::new(1.5, t.accent))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.ui.nephclick_ai.inline_prompt)
+                        .hint_text("Describe what to change in this selection or layer…")
+                        .desired_width(300.0),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let btn = egui::Button::new(RichText::new("Generate ✦").size(12.0).strong().color(Color32::WHITE))
+                    .fill(t.accent)
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(Vec2::new(88.0, 28.0));
+                if (ui.add_enabled(!app.ui.nephclick_ai.busy, btn).clicked() || (enter && !app.ui.nephclick_ai.busy))
+                    && !app.ui.nephclick_ai.inline_prompt.trim().is_empty()
+                {
+                    run_prompt = Some(std::mem::take(&mut app.ui.nephclick_ai.inline_prompt));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                for (label, prompt) in [
+                    ("Remove BG", "Remove the background on the active layer using macOS Vision"),
+                    ("Enhance", "Enhance contrast, clarity, and color balance of this selection/layer"),
+                    ("Blur BG", "Apply a soft Gaussian blur to the active selection or layer"),
+                    ("Warm Glow", "Add a subtle warm cinematic glow and color balance"),
+                ] {
+                    let chip = egui::Button::new(RichText::new(label).size(11.0).color(t.text_dim))
+                        .fill(t.field)
+                        .stroke(Stroke::new(1.0, t.card_border))
+                        .corner_radius(CornerRadius::same(10));
+                    if ui.add_enabled(!app.ui.nephclick_ai.busy, chip).clicked() {
+                        run_prompt = Some(prompt.to_string());
+                    }
+                }
+            });
+        });
+
+    app.ui.nephclick_ai.inline_bar_open = open;
+
+    if let Some(prompt) = run_prompt {
+        let contextual_prompt = format!("{target_label}. Request: {prompt}");
+        app.ui.nephclick_ai.inline_bar_open = false;
+        app.ui.nephclick_ai.open = true;
+        start_agent_turn(app, ctx, contextual_prompt);
+    }
 }

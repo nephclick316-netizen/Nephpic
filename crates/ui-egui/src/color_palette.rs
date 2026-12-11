@@ -186,12 +186,12 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
     let mut save_swatches = false;
 
     let screen = ctx.content_rect().size();
-    let win_w = 368.0_f32.min((screen.x - 40.0).max(280.0));
-    let win_h = 540.0_f32.min((screen.y - 80.0).max(360.0));
     egui::Window::new("Color Palette Generator")
         .id(egui::Id::unique("nephclick_color_palette_window"))
         .open(&mut open)
-        .default_size(Vec2::new(win_w, win_h))
+        .movable(true)
+        .resizable(true)
+        .auto_sized()
         .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(360.0)))
         .resizable(true)
         .frame(

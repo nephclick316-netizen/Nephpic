@@ -108,13 +108,41 @@ fn mask_section(app: &mut NephpicApp, ui: &mut egui::Ui, layer: &Layer, section:
                     }
                 }
                 match section.refine {
-                    Refine::Live => refine_row(ui, false),
+                    Refine::Live => {
+                        refine_row(ui, false);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("⬚ Load Sel").on_hover_text("Load Selection from Mask").clicked() {
+                                edits.push(json!({"__action": "loadSel"}));
+                            }
+                            if ui.button("👁 Toggle").on_hover_text("Enable / Disable Layer Mask").clicked() {
+                                edits.push(json!({"__action": "toggleMask"}));
+                            }
+                            if ui.button("🗑 Delete").on_hover_text("Delete Layer Mask").clicked() {
+                                edits.push(json!({"__action": "deleteMask"}));
+                            }
+                        });
+                    }
                     Refine::Greyed => refine_row(ui, true),
                 }
             });
         },
     );
     for params in edits {
+        if let Some(act) = params.get("__action").and_then(Value::as_str) {
+            let res = match act {
+                "loadSel" => app.run("select.loadSelection", json!({"channel": "mask", "layer": layer_id})),
+                "toggleMask" => app.run("layer.layerMask.disable", json!({"layer": layer_id})),
+                "deleteMask" => app.run("layer.layerMask.delete", json!({"layer": layer_id})),
+                _ => Ok(Value::Null),
+            };
+            if let Err(error) = res {
+                app.ui.status = error;
+                app.ui.status_error = true;
+            }
+            continue;
+        }
         if let Err(error) = app.run(section.command, params) {
             app.ui.status = error;
             app.ui.status_error = true;

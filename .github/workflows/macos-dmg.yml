@@ -40,9 +40,13 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-dmg-${{ inputs.arch || 'aarch64' }}
+          save-if: "true"
       - name: Build macOS DMG
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/macos-targets
           DIST: ${{ runner.temp }}/macos-dist
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"

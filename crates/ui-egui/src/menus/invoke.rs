@@ -218,6 +218,14 @@ fn invoke_early_commands(app: &mut NephpicApp, ctx: &egui::Context, id: &str, pa
         app.ui.color_palette.open = !app.ui.color_palette.open;
         return Some(Ok(json!({ "open": app.ui.color_palette.open })));
     }
+    if id == "window.gradientEditor" {
+        crate::gradient_editor::open(app, None);
+        return Some(Ok(json!({ "open": true })));
+    }
+    if id == "filter.rawDeveloperStudio" || id == "filter.cameraRaw" {
+        crate::raw_developer::open(app);
+        return Some(Ok(json!({ "open": true })));
+    }
     if id == "layer.removeBackgroundVision" {
         return Some(crate::macos_native::run_instant_remove_background(app).map(|msg| json!({ "message": msg })));
     }

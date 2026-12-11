@@ -297,6 +297,11 @@ impl NephpicApp {
         screen_picker::show(self, ui);
         crate::color_palette::show_window(self, &ctx);
         crate::nephclick_ai::show_windows(self, &ctx);
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("nephclick_open_gradient_editor_req"))).unwrap_or(false) {
+            crate::gradient_editor::open(self, None);
+        }
+        crate::gradient_editor::show_window(self, &ctx);
+        crate::raw_developer::show_window(self, &ctx);
         smart_svg_ui::poll(self, &ctx);
         // Esc and the view keys read the window's intents last, once every UI above had its chance at Esc.
         if !crate::dialogs::find_replace_ui::escape(self, &ctx) && !canvas::start_screen::escape_home(self, &ctx, home_escape_blocked) {
