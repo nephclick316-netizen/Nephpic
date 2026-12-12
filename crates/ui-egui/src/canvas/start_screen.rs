@@ -105,7 +105,7 @@ fn scan_recent_computer_folders() -> Vec<FolderImageEntry> {
             entries.push(FolderImageEntry { path, name, folder_label: label, ext, modified });
         }
     }
-    entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.modified));
     entries.truncate(HOME_FOLDER_LIMIT);
     entries
 }
@@ -352,7 +352,7 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
                         if filtered_recent.is_empty() {
                             empty_card(ui, &t, "No recent projects yet. Create a new document or drop an image anywhere to begin.");
                         } else {
-                            render_card_grid(ui, &ctx, &t, &thumbs, &source, filtered_recent.len(), |i| {
+                            render_card_grid(ui, &t, &thumbs, &source, filtered_recent.len(), |i| {
                                 let item = filtered_recent[i];
                                 let ext = item
                                     .path
@@ -418,7 +418,7 @@ pub(super) fn start_screen(app: &mut NephpicApp, ui: &mut egui::Ui) {
                         if filtered_folders.is_empty() {
                             empty_card(ui, &t, "No images found in this folder yet. Drop any PNG, JPG, PSD, or WebP here to open it.");
                         } else {
-                            render_card_grid(ui, &ctx, &t, &thumbs, &source, filtered_folders.len(), |i| {
+                            render_card_grid(ui, &t, &thumbs, &source, filtered_folders.len(), |i| {
                                 let entry = filtered_folders[i];
                                 CardMeta {
                                     path: entry.path.clone(),
@@ -482,7 +482,6 @@ struct CardMeta {
 
 fn render_card_grid(
     ui: &mut egui::Ui,
-    ctx: &egui::Context,
     t: &crate::theme::Tokens,
     thumbs: &craft::ui::primitives::Thumbnails<ThumbKey>,
     source: &dyn craft::ui::primitives::ThumbSource<ThumbKey>,
@@ -490,6 +489,7 @@ fn render_card_grid(
     meta_at: impl Fn(usize) -> CardMeta,
     actions: &mut Vec<StartAction>,
 ) {
+    let ctx = &ui.ctx().clone();
     let avail_w = ui.available_width().max(240.0);
     let gap = 14.0;
     let card_w = 204.0_f32;

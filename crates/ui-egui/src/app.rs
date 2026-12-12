@@ -338,6 +338,8 @@ impl eframe::App for NephpicApp {
         // Arrows on Layers panel rows a click focused move the layers, as on the canvas.
         crate::panels::layers_arrows_to_tool(self, ctx, raw_input);
         shortcuts::clipboard_keys(ctx, ctx.text_edit_focused() || self.ui.text_edit.is_some(), raw_input);
+        // Keys typed into a floating window's own field (the agent's prompt) reach that field only.
+        crate::input_shield::hold_typed_keys(ctx, raw_input);
         #[cfg(not(target_arch = "wasm32"))]
         self.withdraw_stale_input(ctx);
         // A pen held still is no touch screen's press-and-hold right click (stylus.rs).

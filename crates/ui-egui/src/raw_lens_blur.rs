@@ -27,7 +27,7 @@ pub struct SubjectMask {
 
 impl SubjectMask {
     /// Bilinear sample at normalized coordinates, in `0.0..=1.0`.
-    fn sample(&self, u: f32, v: f32) -> f32 {
+    pub(crate) fn sample(&self, u: f32, v: f32) -> f32 {
         if self.w == 0 || self.h == 0 || self.alpha.len() < (self.w * self.h) as usize {
             return 0.0;
         }
@@ -103,15 +103,20 @@ fn detect_blocking(w: u32, h: u32, rgba: Vec<u8>) -> Result<SubjectMask, String>
     let image = nephpic_codecs::Image::from_u8(w, h, nephpic_codecs::ChannelLayout::Rgba, rgba).map_err(|e| format!("build image: {e}"))?;
     let png = nephpic_codecs::encode(&image, nephpic_codecs::Format::Png, &Default::default()).map_err(|e| format!("encode png: {e}"))?;
     let mask_png = crate::macos_native::remove_background_blocking(&png)?;
-    let decoded = nephpic_codecs::decode(&mask_png).map_err(|e| format!("decode mask: {e}"))?;
+    decode_mask_png(&mask_png)
+}
+
+/// A segmentation mask PNG from the on-device helper as a [`SubjectMask`]: a grayscale mask, or a cutout whose alpha
+/// is the mask.
+pub(crate) fn decode_mask_png(mask_png: &[u8]) -> Result<SubjectMask, String> {
+    let decoded = nephpic_codecs::decode(mask_png).map_err(|e| format!("decode mask: {e}"))?;
     let rgba = decoded.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
     let (mw, mh) = (rgba.width(), rgba.height());
     let data = rgba.data();
-    // The helper writes a grayscale mask; when it writes a cutout instead, its alpha is the mask.
     let opaque = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let alpha: Vec<u8> = data.as_chunks::<4>().0.iter().map(|p| if opaque { p[0] } else { p[3] }).collect();
     if !alpha.iter().any(|&a| a > 127) {
-        return Err("No subject was found in this image.".into());
+        return Err("Nothing was found to select there.".into());
     }
     Ok(SubjectMask { w: mw, h: mh, alpha })
 }

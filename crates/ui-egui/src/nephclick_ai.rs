@@ -17,24 +17,12 @@ use serde_json::{Value, json};
 use crate::NephpicApp;
 
 /// How the agent works: it acts through tools instead of explaining.
-const SYSTEM_PROMPT: &str = "You are Nephclick, an action-taking creative agent built into Nephpic, a native image editor. You act directly in the app through tools; you never just describe steps the user could take. Workflow: (1) call get_document_info to see the document and layers; (2) find exact command ids with search_commands (it also returns each command's parameters) and run them with run_command; (3) for higher-level jobs use the dedicated tools: create_text_layer, create_shape, vectorize_image, make_design_editable (rebuild a poster or flat design as editable layers), remove_background_macos, ocr_extract_text_macos, generate_and_apply_palette. When recreating a design from the canvas image, prefer make_design_editable first, then refine fonts, colours and layout with run_command (type.setStyle, layer.setProps, shape.edit). Every step is undoable. Work in small verified steps, check results, fix failures, and finish with a one- or two-sentence summary of what changed.";
+const SYSTEM_PROMPT: &str = "You are Nephclick, an action-taking creative agent built into Nephpic, a native image editor. You act directly in the app through tools; you never just describe steps the user could take. Workflow: (1) call get_document_info to see the document and layers; (2) find exact command ids with search_commands (it also returns each command's parameters) and run them with run_command; (3) for higher-level jobs use the dedicated tools: create_text_layer, create_shape, vectorize_image, make_design_editable (rebuild a poster or flat design as editable layers), remove_background_macos, ocr_extract_text_macos, generate_and_apply_palette. When recreating a design from the canvas image, prefer make_design_editable first, then refine fonts, colours and layout with run_command (type.setStyle, layer.setProps, shape.edit). When the request is about something in the picture, look carefully at the attached canvas image (it is the current document) before you act. For photo development (exposure, colour, perspective/upright correction, red eye, distraction and dust removal, local masks, lens blur) use raw_developer on the selected layer. Every step is undoable. Work in small verified steps, check results, fix failures, and finish with a one- or two-sentence summary of what changed.";
 
-pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4";
+/// The agent picks the model for each request unless the user chose one.
+pub const DEFAULT_OPENROUTER_MODEL: &str = crate::ai_models::AUTO;
 
-pub const PRESET_MODELS: &[(&str, &str)] = &[
-    ("Claude Sonnet 4 (Recommended · Vision)", "anthropic/claude-sonnet-4"),
-    ("Claude Opus 4 (Deep Reasoning · Vision)", "anthropic/claude-opus-4"),
-    ("Claude 3.7 Sonnet (Vision)", "anthropic/claude-3.7-sonnet"),
-    ("Gemini 2.5 Pro (Vision)", "google/gemini-2.5-pro"),
-    ("Gemini 2.5 Flash (Fast · Vision)", "google/gemini-2.5-flash"),
-    ("GPT-4o (Vision)", "openai/gpt-4o"),
-    ("GPT-4.1 (Coding & Tools · Vision)", "openai/gpt-4.1"),
-    ("OpenAI o3 (Reasoning · Vision)", "openai/o3"),
-    ("Qwen 2.5 VL 72B (Open Vision)", "qwen/qwen2.5-vl-72b-instruct"),
-    ("Llama 4 Maverick (Open Vision)", "meta-llama/llama-4-maverick"),
-    ("DeepSeek R1 (Reasoning)", "deepseek/deepseek-r1"),
-    ("Mistral Large 2", "mistralai/mistral-large-2411"),
-];
+use crate::ai_models::{ModelInfo, Tier};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenRouterConfig {
@@ -126,7 +114,14 @@ pub struct NephclickAiState {
     pub inline_bar_pos: [f32; 2],
     pub inline_prompt: String,
     /// Live-fetched OpenRouter model catalog + search filter.
-    pub fetched_models: Vec<String>,
+    pub fetched_models: Vec<ModelInfo>,
+    /// The model that answered last (shown under the reply).
+    pub last_model_used: String,
+    /// The model this turn's follow-up requests stay on.
+    pub turn_model: Option<String>,
+    /// How demanding this turn's request is, and whether it carries the canvas.
+    pub turn_tier: Tier,
+    pub turn_vision: bool,
     pub fetching_models: bool,
     pub model_filter: String,
 }
@@ -162,6 +157,10 @@ impl Default for NephclickAiState {
             inline_bar_pos: [260.0, 180.0],
             inline_prompt: String::new(),
             fetched_models: Vec::new(),
+            last_model_used: String::new(),
+            turn_model: None,
+            turn_tier: Tier::Standard,
+            turn_vision: false,
             fetching_models: false,
             model_filter: String::new(),
         }
@@ -210,7 +209,10 @@ pub fn openrouter_prefs_embedded_ui(ui: &mut egui::Ui) {
 
 /// Async result from OpenRouter key test.
 #[derive(Clone)]
-struct KeyTestSlot(Arc<Mutex<Option<mpsc::Receiver<Result<String, String>>>>>);
+struct KeyTestSlot(Arc<Mutex<Option<mpsc::Receiver<TextReply>>>>);
+
+/// A message, or why there is none.
+type TextReply = Result<String, String>;
 
 fn key_test_slot_id() -> egui::Id {
     egui::Id::unique("nephclick_ai_key_test_slot")
@@ -218,7 +220,10 @@ fn key_test_slot_id() -> egui::Id {
 
 /// Async result from OpenRouter chat completion request.
 #[derive(Clone)]
-struct AgentResponseSlot(Arc<Mutex<Option<mpsc::Receiver<Result<Value, String>>>>>);
+struct AgentResponseSlot(Arc<Mutex<Option<mpsc::Receiver<AgentReply>>>>);
+
+/// An answer and the model that gave it, with notes about models skipped on the way; or why every model failed.
+type AgentReply = Result<(Value, String, Vec<String>), String>;
 
 fn agent_response_slot_id() -> egui::Id {
     egui::Id::unique("nephclick_ai_agent_response_slot")
@@ -290,7 +295,10 @@ fn poll_key_test(ctx: &egui::Context, state: &mut NephclickAiState) {
 
 /// Async result from fetching the live OpenRouter model catalog.
 #[derive(Clone)]
-struct ModelsFetchSlot(Arc<Mutex<Option<mpsc::Receiver<Result<Vec<String>, String>>>>>);
+struct ModelsFetchSlot(Arc<Mutex<Option<mpsc::Receiver<CatalogReply>>>>);
+
+/// The model catalog, or why it could not be read.
+type CatalogReply = Result<Vec<ModelInfo>, String>;
 
 fn models_fetch_slot_id() -> egui::Id {
     egui::Id::unique("nephclick_ai_models_fetch_slot")
@@ -301,19 +309,7 @@ pub fn start_fetch_openrouter_models(ctx: &egui::Context, state: &mut NephclickA
     let (tx, rx) = mpsc::channel();
     let ctx_wake = ctx.clone();
     std::thread::spawn(move || {
-        let res = curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| {
-            let mut ids: Vec<String> = v
-                .get("data")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ids.sort();
-            ids
-        });
+        let res = curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| crate::ai_models::parse_catalog(&v));
         let _ = tx.send(res);
         ctx_wake.request_repaint();
     });
@@ -334,6 +330,7 @@ fn poll_models_fetch(ctx: &egui::Context, state: &mut NephclickAiState) {
         match rx.try_recv() {
             Ok(Ok(ids)) => {
                 let n = ids.len();
+                crate::ai_models::set_catalog(ids.clone());
                 state.fetched_models = ids;
                 state.fetching_models = false;
                 state.key_test_ok = Some(true);
@@ -387,36 +384,19 @@ pub fn openrouter_settings_ui(state: &mut NephclickAiState, ui: &mut egui::Ui) {
     ui.add_space(10.0);
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("AI Model (OpenRouter Model ID)").size(12.5).strong().color(t.text));
+        ui.label(RichText::new("AI Model").size(12.5).strong().color(t.text));
         let fetch_lbl = if state.fetching_models { "Loading…" } else { "↻ Fetch All Models" };
         if ui.add_enabled(!state.fetching_models, egui::Button::new(RichText::new(fetch_lbl).size(11.0))).clicked() {
             start_fetch_openrouter_models(&ctx, state);
         }
     });
-    egui::ComboBox::from_id_salt("openrouter_model_preset")
-        .selected_text(&state.config.model)
-        .width(340.0)
-        .show_ui(ui, |ui| {
-            ui.label(RichText::new("Popular Models").size(11.0).strong().color(t.text_dim));
-            for (label, id) in PRESET_MODELS {
-                if ui.selectable_label(state.config.model == *id, *label).clicked() {
-                    state.config.model = (*id).to_string();
-                }
-            }
-            if !state.fetched_models.is_empty() {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Filter:").size(11.0).color(t.text_dim));
-                    ui.add(egui::TextEdit::singleline(&mut state.model_filter).desired_width(200.0));
-                });
-                let q = state.model_filter.trim().to_ascii_lowercase();
-                for id in state.fetched_models.iter().filter(|m| q.is_empty() || m.to_ascii_lowercase().contains(&q)).take(80) {
-                    if ui.selectable_label(state.config.model == *id, id).clicked() {
-                        state.config.model = id.clone();
-                    }
-                }
-            }
-        });
+    if state.fetched_models.is_empty() && !state.fetching_models {
+        state.fetched_models = crate::ai_models::catalog();
+    }
+    let (_, refresh) = model_picker(ui, &t, &mut state.config.model, &mut state.model_filter, &state.fetched_models, state.fetching_models, 340.0);
+    if refresh {
+        start_fetch_openrouter_models(&ctx, state);
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new("Custom ID:").size(11.5).color(t.text_dim));
         ui.add(egui::TextEdit::singleline(&mut state.config.model).desired_width(260.0));
@@ -509,17 +489,27 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
     let mut trigger_undo = false;
     let mut quick: Option<QuickAction> = None;
 
+    if app.ui.nephclick_ai.fetched_models.is_empty() && !app.ui.nephclick_ai.fetching_models {
+        let known = crate::ai_models::catalog();
+        if known.is_empty() {
+            start_fetch_openrouter_models(ctx, &mut app.ui.nephclick_ai);
+        } else {
+            app.ui.nephclick_ai.fetched_models = known;
+        }
+    }
+    poll_models_fetch(ctx, &mut app.ui.nephclick_ai);
+
     let screen = ctx.content_rect().size();
-    let win_w = 400.0_f32.min((screen.x - 40.0).max(320.0));
-    let win_h = 600.0_f32.min((screen.y - 80.0).max(420.0));
+    let win_w = 420.0_f32.min((screen.x - 40.0).max(340.0));
+    let win_h = 620.0_f32.min((screen.y - 80.0).max(440.0));
     egui::Window::new("Nephclick Agent")
         .id(egui::Id::unique("nephclick_ai_agent_window"))
         .title_bar(false)
         .movable(true)
         .resizable(true)
         .default_size(Vec2::new(win_w, win_h))
-        .min_size(Vec2::new(320.0, 380.0))
-        .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(380.0)))
+        .min_size(Vec2::new(340.0, 400.0))
+        .max_size(Vec2::new((screen.x - 24.0).max(340.0), (screen.y - 48.0).max(400.0)))
         .frame(
             egui::Frame::NONE
                 .fill(t.card)
@@ -528,70 +518,65 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
                 .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(60) })
                 .inner_margin(egui::Margin::same(0)),
         )
-        .show(ctx, |ui| {
+        .show(ctx, |ui| crate::input_shield::fixed_body(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let busy = app.ui.nephclick_ai.busy;
 
-            // ── Header: icon, title + status, model, undo, settings, close ─────────────────────────
-            egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
+            // ── Header: icon, title + status, then undo / settings / close; the model on its own row ──────
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 10, top: 12, bottom: 8 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
                     paint_agent_icon(ui.painter(), icon_rect.center(), 30.0, t.accent, busy, ui.input(|i| i.time));
-                    ui.vertical(|ui| {
+                    // The buttons take their room first, so the title can never run under them.
+                    let buttons_w = 3.0 * 26.0 + 2.0 * 4.0;
+                    let title_w = (ui.available_width() - buttons_w - 8.0).max(60.0);
+                    ui.allocate_ui_with_layout(Vec2::new(title_w, 32.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("Nephclick Agent").size(14.0).strong().color(t.text));
+                        ui.add(egui::Label::new(RichText::new("Nephclick Agent").size(14.0).strong().color(t.text)).truncate());
                         let has_key = !app.ui.nephclick_ai.config.api_key.trim().is_empty();
                         let (dot, txt) = if busy {
-                            (t.accent, "Working…")
-                        } else if has_key {
-                            (Color32::from_rgb(34, 154, 78), "Ready")
+                            (t.accent, "Working…".to_string())
+                        } else if !has_key {
+                            (t.danger, "Add an API key".to_string())
+                        } else if app.ui.nephclick_ai.last_model_used.is_empty() {
+                            (Color32::from_rgb(34, 154, 78), "Ready".to_string())
                         } else {
-                            (t.danger, "Add an API key")
+                            (Color32::from_rgb(34, 154, 78), format!("Ready · last reply: {}", short_model_name(&app.ui.nephclick_ai.last_model_used)))
                         };
                         let r = ui.horizontal(|ui| {
                             let (d, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                             ui.painter().circle_filled(d.center(), 3.5, dot);
-                            ui.label(RichText::new(txt).size(11.0).color(t.text_dim));
+                            ui.add(egui::Label::new(RichText::new(txt).size(11.0).color(t.text_dim)).truncate());
                         });
                         if !has_key && r.response.interact(egui::Sense::click()).clicked() {
                             crate::prefs_ui::open_preferences(app, "integrations");
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         if header_icon_btn(ui, &t, "✕", "Close").clicked() {
                             open = false;
                         }
-                        if header_icon_btn(ui, &t, "⚙", "AI settings (provider, key, model)").clicked() {
+                        if header_icon_btn(ui, &t, "⚙", "AI settings (key, model)").clicked() {
                             crate::prefs_ui::open_preferences(app, "integrations");
                         }
-                        if header_icon_btn(ui, &t, "↶", "Undo the agent's last step").clicked() {
+                        if painted_icon_btn(ui, &t, "Undo the agent's last step", paint_undo_icon).clicked() {
                             trigger_undo = true;
                         }
-                        let short_model = app.ui.nephclick_ai.config.model.rsplit('/').next().unwrap_or(&app.ui.nephclick_ai.config.model).to_string();
-                        let mut changed_model = false;
-                        egui::ComboBox::from_id_salt("nephclick_ai_quick_model")
-                            .selected_text(RichText::new(short_model).size(11.0).color(t.text_dim))
-                            .width(118.0)
-                            .show_ui(ui, |ui| {
-                                for (label, id) in PRESET_MODELS {
-                                    if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, *label).clicked() {
-                                        app.ui.nephclick_ai.config.model = (*id).to_string();
-                                        changed_model = true;
-                                    }
-                                }
-                                for id in app.ui.nephclick_ai.fetched_models.iter().take(40) {
-                                    if ui.selectable_label(app.ui.nephclick_ai.config.model == *id, id).clicked() {
-                                        app.ui.nephclick_ai.config.model = id.clone();
-                                        changed_model = true;
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Model");
-                        if changed_model {
-                            let _ = save_config(&app.ui.nephclick_ai.config);
-                        }
                     });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Model").size(11.0).color(t.text_dim));
+                    let w = ui.available_width();
+                    let st = &mut app.ui.nephclick_ai;
+                    let (changed, refresh) = model_picker(ui, &t, &mut st.config.model, &mut st.model_filter, &st.fetched_models, st.fetching_models, w);
+                    if changed {
+                        let _ = save_config(&st.config);
+                    }
+                    if refresh {
+                        start_fetch_openrouter_models(ctx, st);
+                    }
                 });
             });
             ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom(), Stroke::new(1.0, t.card_border));
@@ -620,7 +605,7 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
             });
 
             // ── Conversation ────────────────────────────────────────────────────────────────────────
-            let composer_h = 112.0;
+            let composer_h = 124.0;
             let chat_h = (ui.available_height() - composer_h).max(120.0);
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("nephclick_chat").max_height(chat_h).min_scrolled_height(chat_h).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
@@ -670,6 +655,7 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
                     ui.label(RichText::new(&app.ui.nephclick_ai.status).size(11.0).color(t.text_dim));
                 }
                 let input_id = egui::Id::unique("nephclick_ai_prompt_input");
+                crate::input_shield::guard_text(ui.ctx(), input_id);
                 let focused = ui.memory(|m| m.has_focus(input_id));
                 let enter_send = focused && !busy && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 let border = if focused { t.accent } else { t.card_border };
@@ -727,7 +713,7 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
                         });
                     });
             });
-        });
+        }));
 
     app.ui.nephclick_ai.open = open;
 
@@ -807,6 +793,97 @@ fn header_icon_btn(ui: &mut egui::Ui, t: &crate::theme::Tokens, glyph: &str, tip
 
 /// The Nephclick Agent mark: a rounded-hexagon "lens" holding an orbiting node graph with a bright core, the
 /// agent's tools connected around its intelligence. Animates its orbit while `busy`.
+/// A header button whose icon is drawn (`paint` gets the icon's square and colour).
+fn painted_icon_btn(ui: &mut egui::Ui, t: &crate::theme::Tokens, tip: &str, paint: fn(&egui::Painter, Rect, Color32)) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), t.field);
+    }
+    paint(ui.painter(), rect.shrink(6.0), if resp.hovered() { t.text } else { t.text_dim });
+    resp.on_hover_text(tip)
+}
+
+/// The undo icon: a counter-clockwise arc ending in an arrow head on its left.
+fn paint_undo_icon(p: &egui::Painter, r: Rect, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    let c = egui::pos2(r.center().x + r.width() * 0.08, r.center().y + r.height() * 0.12);
+    let rad = r.width() * 0.38;
+    let pts: Vec<egui::Pos2> = (0..=16)
+        .map(|i| {
+            // From the left (180°) over the top to the lower right (≈ 30° below the horizontal).
+            let a = std::f32::consts::PI + (i as f32 / 16.0) * (std::f32::consts::PI * 1.2);
+            egui::pos2(c.x + rad * a.cos(), c.y + rad * a.sin())
+        })
+        .collect();
+    let tip = pts[0];
+    p.add(egui::Shape::line(pts, stroke));
+    let head = r.width() * 0.26;
+    p.line_segment([tip, tip + Vec2::new(-head * 0.55, -head * 0.75)], stroke);
+    p.line_segment([tip, tip + Vec2::new(head * 0.75, -head * 0.45)], stroke);
+}
+
+/// A model id without its provider prefix and variant tag.
+fn short_model_name(id: &str) -> String {
+    id.rsplit('/').next().unwrap_or(id).to_string()
+}
+
+/// The model list: Auto first, then every model OpenRouter serves, searchable, with its price and whether it reads
+/// images. Returns whether the choice changed and whether the list should be fetched again.
+fn model_picker(ui: &mut egui::Ui, t: &crate::theme::Tokens, model: &mut String, search: &mut String, models: &[ModelInfo], fetching: bool, width: f32) -> (bool, bool) {
+    let auto = model.as_str() == crate::ai_models::AUTO;
+    let label = if auto {
+        "✦ Auto · best model for each task".to_string()
+    } else {
+        models.iter().find(|m| m.id == *model).map_or_else(|| model.clone(), |m| format!("{} · {}", m.name, m.price_label()))
+    };
+    let resp = ui.add_sized(
+        [width.max(120.0), 26.0],
+        egui::Button::new(RichText::new(format!("{label}  ▾")).size(11.5).color(t.text)).truncate().fill(t.field).stroke(Stroke::new(1.0, t.card_border)).corner_radius(CornerRadius::same(8)),
+    );
+    let mut changed = false;
+    let mut refresh = false;
+    let popup_w = width.max(320.0);
+    egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(popup_w).show(|ui| {
+        ui.set_min_width(popup_w);
+        let search_id = egui::Id::unique("nephclick_ai_model_search");
+        crate::input_shield::guard_text(ui.ctx(), search_id);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(search).id(search_id).hint_text("Search models…").desired_width((ui.available_width() - 86.0).max(80.0)));
+            if ui.add_enabled(!fetching, egui::Button::new(if fetching { "Loading…" } else { "↻ Refresh" })).clicked() {
+                refresh = true;
+            }
+        });
+        if ui
+            .selectable_label(auto, RichText::new("✦ Auto — a free or cheap model for quick edits, a stronger one for complex work").size(11.5))
+            .clicked()
+        {
+            *model = crate::ai_models::AUTO.to_string();
+            changed = true;
+            ui.close();
+        }
+        ui.separator();
+        let q = search.trim().to_lowercase();
+        egui::ScrollArea::vertical().id_salt("nephclick_ai_model_list").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            if models.is_empty() {
+                ui.label(RichText::new(if fetching { "Loading the OpenRouter model list…" } else { "No model list yet: press Refresh." }).size(11.5).color(t.text_dim));
+            }
+            let mut listed: Vec<&ModelInfo> = models.iter().filter(|m| q.is_empty() || m.id.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q)).collect();
+            // Models that can act (call tools) first.
+            listed.sort_by_key(|m| !m.tools);
+            for m in listed {
+                let badges = format!("{}{}", if m.vision { "  · sees images" } else { "" }, if m.tools { "" } else { "  · chat only, can't act" });
+                let text = RichText::new(format!("{}  ·  {}{badges}", m.name, m.price_label())).size(11.5).color(if m.tools { t.text } else { t.text_dim });
+                if ui.selectable_label(*model == m.id, text).on_hover_text(&m.id).clicked() {
+                    *model = m.id.clone();
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    });
+    (changed, refresh)
+}
+
 pub fn paint_agent_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, accent: Color32, busy: bool, time: f64) {
     let r = size * 0.5;
     // Rounded hexagon body.
@@ -859,46 +936,121 @@ fn start_agent_turn(app: &mut NephpicApp, ctx: &egui::Context, prompt: String) {
         }));
     }
 
-    // Build user message (with optional base64 PNG canvas snapshot for vision-capable models)
-    let user_msg = if app.ui.nephclick_ai.config.include_canvas_vision
-        && let Ok((png_bytes, _, _)) = crate::macos_native::active_doc_png_bytes(app, 768)
-    {
+    // The canvas goes with the message, large enough to see details (a cape, a logo), for models that read images.
+    let snapshot = if app.ui.nephclick_ai.config.include_canvas_vision { crate::macos_native::active_doc_png_bytes(app, 1280).ok() } else { None };
+    let user_msg = if let Some((png_bytes, w, h)) = snapshot {
         let b64 = base64_encode(&png_bytes);
         json!({
             "role": "user",
             "content": [
-                { "type": "text", "text": prompt },
-                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+                { "type": "text", "text": format!("{prompt}\n\n(Attached: the current canvas, {w}×{h} preview of the document.)") },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}"), "detail": "high" } }
             ]
         })
     } else {
         json!({ "role": "user", "content": prompt })
     };
-
-    app.ui.nephclick_ai.api_messages.push(user_msg);
+    let st = &mut app.ui.nephclick_ai;
+    // Earlier snapshots are out of date: only the newest canvas travels with the conversation.
+    for m in &mut st.api_messages {
+        if m["role"] == "user"
+            && let Some(parts) = m["content"].as_array()
+        {
+            let text = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+            m["content"] = json!(text);
+        }
+    }
+    st.turn_vision = user_msg["content"].is_array();
+    st.turn_tier = crate::ai_models::classify(&prompt);
+    st.turn_model = None;
+    st.api_messages.push(user_msg);
     dispatch_openrouter_request(app, ctx);
 }
 
+/// Sends the conversation on a worker thread. The model: this turn's, else the user's choice, else (Auto) the
+/// cheapest capable model for the request's tier; a model that can't serve the request hands it to the next one.
 fn dispatch_openrouter_request(app: &mut NephpicApp, ctx: &egui::Context) {
-    let api_key = app.ui.nephclick_ai.config.api_key.trim().to_string();
-    let model = app.ui.nephclick_ai.config.model.trim().to_string();
-    let body = json!({
-        "model": if model.is_empty() { DEFAULT_OPENROUTER_MODEL } else { &model },
-        "messages": app.ui.nephclick_ai.api_messages,
-        "tools": agent_tool_definitions(),
-        "tool_choice": "auto"
-    });
+    let st = &mut app.ui.nephclick_ai;
+    let api_key = st.config.api_key.trim().to_string();
+    let chosen = st.config.model.trim().to_string();
+    let pinned = st.turn_model.clone();
+    let (tier, vision) = (st.turn_tier, st.turn_vision);
+    let messages = st.api_messages.clone();
+    let tools = agent_tool_definitions();
 
     let (tx, rx) = mpsc::channel();
     let ctx_wake = ctx.clone();
+    let chosen_for_status = chosen.clone();
     std::thread::spawn(move || {
-        let res = curl_openrouter_post(&api_key, "https://openrouter.ai/api/v1/chat/completions", &body);
-        let _ = tx.send(res);
+        let mut catalog = crate::ai_models::catalog();
+        if catalog.is_empty()
+            && let Ok(v) = curl_openrouter_get(&api_key, "https://openrouter.ai/api/v1/models")
+        {
+            catalog = crate::ai_models::parse_catalog(&v);
+            crate::ai_models::set_catalog(catalog.clone());
+        }
+        let mut notes = Vec::new();
+        let mut order: Vec<String> = Vec::new();
+        if let Some(m) = pinned {
+            order.push(m);
+        } else if !chosen.is_empty() && chosen != crate::ai_models::AUTO {
+            let info = catalog.iter().find(|m| m.id == chosen);
+            match info {
+                Some(m) if vision && !m.vision => notes.push(format!("{} can't read images, so a vision model answered this request.", m.name)),
+                Some(m) if !m.tools => notes.push(format!("{} can't use tools, so a model that can act answered this request.", m.name)),
+                _ => order.push(chosen.clone()),
+            }
+        }
+        order.extend(crate::ai_models::candidates(&catalog, tier, vision));
+        let mut seen = std::collections::HashSet::new();
+        order.retain(|m| seen.insert(m.clone()));
+
+        let mut last_err = "No model is available on OpenRouter for this request.".to_string();
+        let mut reply: AgentReply = Err(last_err.clone());
+        for model in order.iter().take(5) {
+            let body = json!({ "model": model, "messages": messages, "tools": tools, "tool_choice": "auto" });
+            match curl_openrouter_post(&api_key, "https://openrouter.ai/api/v1/chat/completions", &body) {
+                Ok(v) if v.pointer("/choices/0/message").is_some() => {
+                    reply = Ok((v, model.clone(), notes));
+                    break;
+                }
+                Ok(v) => {
+                    let e = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("Unexpected response from OpenRouter").to_string();
+                    let code = v.pointer("/error/code").map(|c| c.to_string()).unwrap_or_default();
+                    if crate::ai_models::try_another_model(&format!("{e} {code}")) {
+                        notes.push(format!("{model} was skipped ({e})."));
+                        last_err = e;
+                        continue;
+                    }
+                    reply = Err(e);
+                    break;
+                }
+                Err(e) => {
+                    if crate::ai_models::try_another_model(&e) {
+                        notes.push(format!("{model} was skipped ({e})."));
+                        last_err = e;
+                        continue;
+                    }
+                    reply = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Err(e) = &reply
+            && e == "No model is available on OpenRouter for this request."
+        {
+            reply = Err(last_err);
+        }
+        let _ = tx.send(reply);
         ctx_wake.request_repaint();
     });
     ctx.data_mut(|d| d.insert_temp(agent_response_slot_id(), AgentResponseSlot(Arc::new(Mutex::new(Some(rx))))));
-    app.ui.nephclick_ai.busy = true;
-    app.ui.nephclick_ai.status = "Nephclick AI is thinking & preparing actions…".to_string();
+    st.busy = true;
+    st.status = match (&st.turn_model, chosen_for_status.as_str()) {
+        (Some(m), _) => format!("Working with {}…", short_model_name(m)),
+        (None, crate::ai_models::AUTO) => format!("Choosing a model for this {}…", tier.label()),
+        (None, m) => format!("Asking {}…", short_model_name(m)),
+    };
 }
 
 fn poll_agent_response(app: &mut NephpicApp, ctx: &egui::Context) {
@@ -933,7 +1085,12 @@ fn poll_agent_response(app: &mut NephpicApp, ctx: &egui::Context) {
             app.ui.nephclick_ai.status = format!("Error: {e}");
             app.ui.nephclick_ai.chat.push(AiChatEntry { role: "assistant".to_string(), text: format!("OpenRouter request failed: {e}"), actions: Vec::new() });
         }
-        Ok(resp_json) => {
+        Ok((resp_json, used_model, notes)) => {
+            app.ui.nephclick_ai.turn_model = Some(used_model.clone());
+            app.ui.nephclick_ai.last_model_used = used_model;
+            for note in notes {
+                app.ui.nephclick_ai.chat.push(AiChatEntry { role: "assistant".to_string(), text: note, actions: Vec::new() });
+            }
             let Some(msg) = resp_json.pointer("/choices/0/message").cloned() else {
                 let err_msg = resp_json
                     .pointer("/error/message")
@@ -950,7 +1107,7 @@ fn poll_agent_response(app: &mut NephpicApp, ctx: &egui::Context) {
             let content = msg.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
 
-            if !tool_calls.is_empty() && app.ui.nephclick_ai.steps_taken_this_turn < 8 {
+            if !tool_calls.is_empty() && app.ui.nephclick_ai.steps_taken_this_turn < 16 {
                 let mut executed_steps = Vec::new();
                 for call in tool_calls {
                     let call_id = call.get("id").and_then(Value::as_str).unwrap_or("call").to_string();
@@ -1122,12 +1279,43 @@ fn execute_agent_tool(app: &mut NephpicApp, name: &str, args: &Value) -> (bool, 
                 Err(e) => (false, e.clone(), e),
             }
         }
+        "raw_developer" => match crate::raw_developer::agent_action(app, args) {
+            Ok(m) => (true, m.clone(), format!("RAW Developer: {}", args.get("action").and_then(Value::as_str).unwrap_or("get"))),
+            Err(e) => (false, e.clone(), e),
+        },
         other => (false, format!("Unknown tool: {other}"), format!("Unknown tool {other}")),
     }
 }
 
 fn agent_tool_definitions() -> Value {
     json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "raw_developer",
+                "description": "Photo development of the SELECTED pixel layer (never the whole document): exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, texture, clarity, dehaze, vignette, grain, sharpening, noise_red, curves, HSL, colour grading, lens blur; Upright perspective correction; spot/dust/blemish healing; removing a person or object at a point; red-eye; reflection reduction; local masks (subject, sky, background, people, linear, radial, color_range, luminance_range) with their own adjustments. Call with action=get to read settings, change them with set/upright/add_mask/..., then action=apply (or apply:true) to write the result into the layer as one undoable step.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["open", "get", "set", "reset", "upright", "auto_grade", "remove_dust", "remove_blemishes", "red_eye", "reduce_reflections", "add_mask", "remove_object_at", "apply"] },
+                        "params": { "type": "object", "description": "For set: settings by name, e.g. {\"exposure\":0.5,\"contrast\":20,\"temp\":-10,\"geo_rotate\":2}" },
+                        "mode": { "type": "string", "enum": ["off", "auto", "level", "vertical", "full"], "description": "For upright" },
+                        "amount": { "type": "number", "description": "For reduce_reflections, 0..100" },
+                        "kind": { "type": "string", "description": "For add_mask: subject, sky, background, people, linear, radial, color_range, luminance_range" },
+                        "invert": { "type": "boolean" },
+                        "a": { "type": "array", "items": { "type": "number" }, "description": "Mask point [x,y] 0..1: gradient start or radial centre" },
+                        "b": { "type": "array", "items": { "type": "number" }, "description": "Mask point [x,y] 0..1: gradient end or radial corner" },
+                        "color": { "type": "string", "description": "For color_range: #RRGGBB" },
+                        "exposure": { "type": "number" }, "contrast": { "type": "number" }, "highlights": { "type": "number" }, "shadows": { "type": "number" },
+                        "temp": { "type": "number" }, "tint": { "type": "number" }, "saturation": { "type": "number" },
+                        "x": { "type": "number", "description": "For remove_object_at, 0..1 across the image" },
+                        "y": { "type": "number", "description": "For remove_object_at, 0..1 down the image" },
+                        "apply": { "type": "boolean", "description": "Develop the selected layer right after this action" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
         {
             "type": "function",
             "function": {
@@ -1292,7 +1480,7 @@ fn curl_openrouter_post(api_key: &str, url: &str, body: &Value) -> Result<Value,
         .args([
             "-sS",
             "--max-time",
-            "90",
+            "180",
             "-X",
             "POST",
             "-H",
@@ -1400,6 +1588,7 @@ fn show_inline_prompt_bar(app: &mut NephpicApp, ctx: &egui::Context) {
                     });
                     // Prompt field with send button inside one rounded field.
                     let input_id = egui::Id::unique("nephclick_inline_prompt");
+                    crate::input_shield::guard_text(ui.ctx(), input_id);
                     let focused = ui.memory(|m| m.has_focus(input_id));
                     egui::Frame::NONE
                         .fill(t.field)

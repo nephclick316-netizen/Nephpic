@@ -229,7 +229,7 @@ fn ensure_live_preset_thumbs(app: &NephpicApp, ctx: &egui::Context) -> Option<Ca
         for preset in cat.presets {
             let (bri, con, sat, rm, gm, bm, bw) = preset.preview;
             let mut px = base.pixels.clone();
-            for chunk in px.chunks_exact_mut(4) {
+            for chunk in px.as_chunks_mut::<4>().0.iter_mut() {
                 let mut r = chunk[0] as f32 / 255.0;
                 let mut g = chunk[1] as f32 / 255.0;
                 let mut b = chunk[2] as f32 / 255.0;

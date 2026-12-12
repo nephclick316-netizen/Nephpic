@@ -121,7 +121,10 @@ impl ColorPaletteState {
 
 /// Background channel for non-blocking screen color picking, stored in egui temp data.
 #[derive(Clone)]
-struct ScreenPickSlot(std::sync::Arc<std::sync::Mutex<Option<mpsc::Receiver<Result<[u8; 3], String>>>>>);
+struct ScreenPickSlot(std::sync::Arc<std::sync::Mutex<Option<PickReceiver>>>);
+
+/// Where a screen pick's colour arrives.
+type PickReceiver = mpsc::Receiver<Result<[u8; 3], String>>;
 
 fn screen_pick_slot_id() -> egui::Id {
     egui::Id::unique("nephclick_color_palette_screen_pick")
@@ -191,9 +194,9 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         .open(&mut open)
         .movable(true)
         .resizable(true)
-        .auto_sized()
-        .max_size(Vec2::new((screen.x - 24.0).max(320.0), (screen.y - 48.0).max(360.0)))
-        .resizable(true)
+        .default_size(Vec2::new(440.0_f32.min(screen.x - 40.0), 600.0_f32.min(screen.y - 60.0)))
+        .min_size(Vec2::new(340.0, 360.0))
+        .max_size(Vec2::new((screen.x - 24.0).max(340.0), (screen.y - 48.0).max(360.0)))
         .frame(
             egui::Frame::NONE
                 .fill(t.card)
@@ -201,7 +204,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                 .corner_radius(CornerRadius::same(16))
                 .inner_margin(egui::Margin::same(14)),
         )
-        .show(ctx, |ui| {
+        .show(ctx, |ui| crate::input_shield::fixed_body(ui, |ui| egui::ScrollArea::vertical().id_salt("color_palette_body").auto_shrink([false, false]).show(ui, |ui| {
             let st = &mut app.ui.color_palette;
 
             // ---- Top bar: Pick from anywhere on screen + base color swatch ----
@@ -220,7 +223,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     st.set_base(srgb);
                 }
 
-                let hex_resp = ui.add(egui::TextEdit::singleline(&mut st.hex_input).desired_width(72.0));
+                let hex_resp = crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut st.hex_input).desired_width(72.0));
                 if hex_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(parsed) = parse_hex_rgb(&st.hex_input) {
                         st.set_base(parsed);
@@ -367,7 +370,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&st.status).size(11.5).color(t.text_dim));
             }
-        });
+        })));
 
     app.ui.color_palette.open = open;
 

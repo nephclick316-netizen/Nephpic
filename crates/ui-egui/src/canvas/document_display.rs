@@ -285,6 +285,11 @@ fn pasteboard_color(app: &NephpicApp) -> PasteboardColor {
 /// the document's picture into the slot the canvas reserved under the controls, so the picture shows what this pass's
 /// press and moves did. `view` is the view after the canvas's pass.
 pub(crate) fn show(app: &mut NephpicApp, ui: &mut egui::Ui, view: &mut View, pass: &CanvasPass<'_>) -> Shown {
+    // A scroll over a popup or floating window above the canvas (a model list, a menu) is not the canvas's.
+    crate::input_shield::canvas_without_foreign_wheel(ui, |ui| show_canvas(app, ui, view, pass))
+}
+
+fn show_canvas(app: &mut NephpicApp, ui: &mut egui::Ui, view: &mut View, pass: &CanvasPass<'_>) -> Shown {
     let (ctx, host, idx, doc, output, rect, ppp) = (pass.ctx, pass.host, pass.host.idx, pass.doc, pass.output, pass.rect, pass.ppp);
     let given = view.canvas_view(rect, ppp, pass.flip, pass.aspect);
     let id = host.canvas_id();

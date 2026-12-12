@@ -12,6 +12,12 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, S
 use serde::{Deserialize, Serialize};
 
 use crate::NephpicApp;
+use crate::raw_lens_blur::MaskHandle;
+use crate::raw_tools::{self, Eye, LocalMask, MaskKind, Spot, UprightMode};
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RawRailTab {
@@ -126,15 +132,84 @@ pub struct RawDevelopParams {
     pub geo_scale: f32,
     pub geo_offset_x: f32,
     pub geo_offset_y: f32,
-    // Remove / Red Eye (Img 9 & 11)
+    /// Upright: the automatic perspective correction last applied, and the guides drawn for Guided
+    /// (`[x0, y0, x1, y1]`, normalized source coordinates).
+    #[serde(default)]
+    pub geo_upright: UprightMode,
+    #[serde(default)]
+    pub geo_guides: Vec<[f32; 4]>,
+    /// Scale up so a correction leaves no empty corners.
+    #[serde(default = "default_true")]
+    pub geo_constrain: bool,
+    // Remove (Img 9)
     pub remove_size: f32,
+    /// Healed and cloned spots.
+    #[serde(default)]
+    pub remove_spots: Vec<Spot>,
+    /// People and objects removed (on-device segmentation; not saved).
+    #[serde(skip)]
+    pub remove_regions: Vec<MaskHandle>,
+    /// Reflection and glare reduction, 0..100.
+    #[serde(default)]
+    pub reflections: f32,
+    // Red Eye (Img 11)
     pub red_eye_pupil: f32,
     pub red_eye_darken: f32,
-    // Active Mask local boost (Img 10)
-    pub active_mask_kind: String,
-    pub mask_exposure: f32,
-    pub mask_temp: f32,
-    pub mask_saturation: f32,
+    #[serde(default)]
+    pub red_eyes: Vec<Eye>,
+    /// Local adjustment masks (Img 10).
+    #[serde(default)]
+    pub masks: Vec<LocalMask>,
+}
+
+impl RawDevelopParams {
+    /// The geometry settings.
+    pub fn geo(&self) -> raw_tools::Geo {
+        raw_tools::Geo {
+            rotate: self.geo_rotate,
+            vertical: self.geo_vertical,
+            horizontal: self.geo_horizontal,
+            scale: self.geo_scale,
+            aspect: self.geo_aspect,
+            offset_x: self.geo_offset_x,
+            offset_y: self.geo_offset_y,
+            distortion: self.distortion,
+        }
+    }
+
+    /// Takes over what belongs to this picture alone from `from` (spots, removals, eyes, masks, guides, the subject):
+    /// a preset or another image's settings never carry them.
+    pub fn keep_image_specific(&mut self, from: &RawDevelopParams) {
+        self.subject_mask = from.subject_mask.clone();
+        self.remove_spots = from.remove_spots.clone();
+        self.remove_regions = from.remove_regions.clone();
+        self.red_eyes = from.red_eyes.clone();
+        self.masks = from.masks.clone();
+        self.geo_guides = from.geo_guides.clone();
+    }
+
+    /// What the cached retouch stage depends on.
+    fn retouch_key(&self) -> RetouchKey {
+        RetouchKey {
+            spots: self.remove_spots.clone(),
+            regions: self.remove_regions.clone(),
+            reflections: self.reflections,
+            eyes: self.red_eyes.clone(),
+            pupil: self.red_eye_pupil,
+            darken: self.red_eye_darken,
+        }
+    }
+}
+
+/// The inputs of the retouch stage (spot healing, removals, reflections, red eye), to know when to redo it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RetouchKey {
+    spots: Vec<Spot>,
+    regions: Vec<MaskHandle>,
+    reflections: f32,
+    eyes: Vec<Eye>,
+    pupil: f32,
+    darken: f32,
 }
 
 impl Default for RawDevelopParams {
@@ -198,13 +273,17 @@ impl Default for RawDevelopParams {
             geo_scale: 100.0,
             geo_offset_x: 0.0,
             geo_offset_y: 0.0,
+            geo_upright: UprightMode::Off,
+            geo_guides: Vec::new(),
+            geo_constrain: true,
             remove_size: 25.0,
+            remove_spots: Vec::new(),
+            remove_regions: Vec::new(),
+            reflections: 0.0,
             red_eye_pupil: 50.0,
             red_eye_darken: 50.0,
-            active_mask_kind: String::new(),
-            mask_exposure: 0.0,
-            mask_temp: 0.0,
-            mask_saturation: 0.0,
+            red_eyes: Vec::new(),
+            masks: Vec::new(),
         }
     }
 }
@@ -245,6 +324,42 @@ pub struct RawDeveloperState {
     pub lens_detect_requested: bool,
     /// Subject detection is running.
     pub lens_detecting: bool,
+    /// The Remove tab's tool.
+    pub remove_tool: RemoveTool,
+    /// The selected local mask (index into `params.masks`), its brush size and whether its overlay shows.
+    pub selected_mask: Option<usize>,
+    pub mask_brush: f32,
+    pub show_mask_overlay: bool,
+    /// Where a drag on the preview started (normalized output coordinates), and the last brush dab.
+    pub drag_from: Option<[f32; 2]>,
+    pub last_dab: Option<[f32; 2]>,
+    /// Requests from the tabs, carried out where the preview pixels are at hand.
+    pub pending: Vec<Pending>,
+    pub next_mask_id: u64,
+}
+
+/// The Remove tab's tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoveTool {
+    /// Heal: patch the spot from a matching area, blended into its surroundings.
+    #[default]
+    Heal,
+    /// Clone: copy a matching area as it is.
+    Clone,
+    /// Remove a person or object: click it, it is selected on the device and filled from its surroundings.
+    Object,
+}
+
+/// A request the tabs make on the preview's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pending {
+    Upright(UprightMode),
+    DetectSpots { blemishes: bool },
+    DetectRedEyes,
+    /// Segment the mask with this id (Subject, Background, People, Sky).
+    Segment(u64),
+    /// Select the object under the source point `(u, v)`, for removal or for a mask.
+    ObjectAt { target: raw_tools::JobTarget, u: f32, v: f32 },
 }
 
 impl Default for RawDeveloperState {
@@ -266,6 +381,14 @@ impl Default for RawDeveloperState {
             status: String::new(),
             lens_detect_requested: false,
             lens_detecting: false,
+            remove_tool: RemoveTool::Heal,
+            selected_mask: None,
+            mask_brush: 4.0,
+            show_mask_overlay: true,
+            drag_from: None,
+            last_dab: None,
+            pending: Vec::new(),
+            next_mask_id: 1,
         }
     }
 }
@@ -274,6 +397,11 @@ impl Default for RawDeveloperState {
 #[derive(Clone)]
 struct RawPreviewCache {
     batch_idx: usize,
+    /// The layer the preview shows (the document's item), to notice another layer being selected.
+    layer: Option<nephpic_doc::LayerId>,
+    retouch_key: RetouchKey,
+    retouched: Vec<u8>,
+    last_overlay: Option<LocalMask>,
     source_w: u32,
     source_h: u32,
     source_rgba: Vec<u8>,
@@ -310,22 +438,51 @@ fn save_user_presets(list: &[SavedRawPreset]) -> Result<(), String> {
 
 /// Open the RAW Developer Studio on the active document.
 pub fn open(app: &mut NephpicApp) {
-    let doc_name = app.session.active().map(|s| s.doc.name.clone()).unwrap_or_else(|| "Active Document".to_string());
+    // The filmstrip's caption for the document: the layer that is developed.
+    let doc_name = app
+        .session
+        .active()
+        .map(|s| {
+            let layer = s.active_layer().and_then(|id| s.doc.layer(id)).map(|l| l.name.clone()).unwrap_or_default();
+            if layer.is_empty() { s.doc.name.clone() } else { format!("{layer} · {}", s.doc.name) }
+        })
+        .unwrap_or_else(|| "Active Document".to_string());
     let st = &mut app.ui.raw_developer;
     if !st.presets_loaded {
         st.user_presets = load_user_presets();
         st.presets_loaded = true;
     }
     st.params = RawDevelopParams::default();
+    st.selected_mask = None;
+    st.pending.clear();
     st.batch = vec![BatchImageItem { path: None, name: doc_name, params: RawDevelopParams::default(), selected: true }];
     st.active_batch_idx = 0;
     st.status.clear();
     st.open = true;
 }
 
-/// Real per-pixel RAW image processing pipeline (Light, Color, Curve, Color Mixer 8-band HSL,
-/// Color Grading 3-way wheels, Calibration, Vignette, Clarity/Sharpen, Lens Blur, B&W, Geometry).
+/// The whole pipeline: the retouch stage, then development.
 pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Vec<u8>, [u32; 64], [u32; 64], [u32; 64]) {
+    let retouched = retouch_rgba(src, w, h, p);
+    develop_rgba(&retouched, w, h, p, None)
+}
+
+/// The retouch stage, on the source pixels: spot healing and cloning, people and object removal, reflection
+/// reduction and red-eye correction.
+pub fn retouch_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> Vec<u8> {
+    let mut buf = src.to_vec();
+    for region in p.remove_regions.iter().filter_map(|r| r.0.as_ref()) {
+        raw_tools::remove_region(&mut buf, w, h, region);
+    }
+    raw_tools::heal_spots(&mut buf, w, h, &p.remove_spots);
+    raw_tools::reduce_reflections(&mut buf, w, h, p.reflections);
+    raw_tools::fix_red_eyes(&mut buf, w, h, &p.red_eyes, p.red_eye_pupil, p.red_eye_darken);
+    buf
+}
+
+/// Development (Light, Color, Curve, Color Mixer 8-band HSL, Color Grading 3-way wheels, Calibration, local masks,
+/// Lens Blur, Geometry, Vignette, Grain) of retouched pixels, with the result's RGB histogram.
+pub fn develop_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams, overlay: Option<&LocalMask>) -> (Vec<u8>, [u32; 64], [u32; 64], [u32; 64]) {
     let mut out = vec![0u8; src.len()];
     let mut hist_r = [0u32; 64];
     let mut hist_g = [0u32; 64];
@@ -343,7 +500,6 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
     let wh_adj = p.whites / 260.0;
     let bl_adj = p.blacks / 260.0;
     let vig_str = p.vignette / 100.0;
-    let mask_exp = 2.0_f32.powf(p.mask_exposure);
 
     // Precompute 256-entry LUTs for RGB + R/G/B curves
     let lut_rgb = build_curve_lut(&p.curve_rgb);
@@ -355,12 +511,6 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
     let hf = h.max(1) as f32;
     let cx = wf * 0.5;
     let cy = hf * 0.5;
-    let angle = p.geo_rotate.to_radians();
-    let (sin_a, cos_a) = (angle.sin(), angle.cos());
-    let inv_scale = 100.0 / p.geo_scale.clamp(25.0, 250.0);
-    let off_x = p.geo_offset_x * wf * 0.005;
-    let off_y = p.geo_offset_y * hf * 0.005;
-    let has_geo = p.geo_rotate.abs() > 0.01 || (p.geo_scale - 100.0).abs() > 0.1 || p.geo_offset_x.abs() > 0.01 || p.geo_offset_y.abs() > 0.01;
 
     // Color grading RGB tint vectors
     let shd_rgb = wheel_tint(p.grade_shd[0], p.grade_shd[1]);
@@ -372,25 +522,9 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
     let has_cal = p.cal_red_sat.abs() > 0.1 || p.cal_green_sat.abs() > 0.1 || p.cal_blue_sat.abs() > 0.1 || p.cal_shadow_tint.abs() > 0.1;
 
     for y in 0..h {
-        let ny = (y as f32 - cy) / hf;
         for x in 0..w {
-            let nx = (x as f32 - cx) / wf;
-            let (sx, sy) = if has_geo {
-                let dx = (x as f32 - cx - off_x) * inv_scale;
-                let dy = (y as f32 - cy - off_y) * inv_scale;
-                let rx = dx * cos_a + dy * sin_a + cx;
-                let ry = -dx * sin_a + dy * cos_a + cy;
-                (rx.round() as i32, ry.round() as i32)
-            } else {
-                (x as i32, y as i32)
-            };
-
             let dst_idx = ((y * w + x) * 4) as usize;
-            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
-                out[dst_idx..dst_idx + 4].copy_from_slice(&[0, 0, 0, 255]);
-                continue;
-            }
-            let src_idx = ((sy as u32 * w + sx as u32) * 4) as usize;
+            let src_idx = dst_idx;
 
             let mut r = src[src_idx] as f32 / 255.0;
             let mut g = src[src_idx + 1] as f32 / 255.0;
@@ -398,9 +532,9 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
             let a = src[src_idx + 3];
 
             // 1. Light: Exposure, Contrast, Highlights/Shadows, Whites/Blacks, Dehaze
-            r *= exp_mul * mask_exp;
-            g *= exp_mul * mask_exp;
-            b *= exp_mul * mask_exp;
+            r *= exp_mul;
+            g *= exp_mul;
+            b *= exp_mul;
 
             let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
             let sh_w = (1.0 - lum).powi(2);
@@ -411,8 +545,8 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
             b = (b + tone_delta - 0.5) * (con_mul + dehaze * 0.35) + 0.5;
 
             // 2. White Balance (Temp / Tint)
-            r += temp_shift + p.mask_temp / 320.0;
-            b -= temp_shift + p.mask_temp / 320.0;
+            r += temp_shift;
+            b -= temp_shift;
             g -= tint_shift;
             r += tint_shift * 0.5;
             b += tint_shift * 0.5;
@@ -459,42 +593,23 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
                 let max_c = r.max(g).max(b);
                 let min_c = r.min(g).min(b);
                 let cur_sat = max_c - min_c;
-                let eff_sat = (sat_mul + vib * (1.0 - cur_sat) + p.mask_saturation / 100.0).max(0.0);
+                let eff_sat = (sat_mul + vib * (1.0 - cur_sat)).max(0.0);
                 r = lum2 + (r - lum2) * eff_sat;
                 g = lum2 + (g - lum2) * eff_sat;
                 b = lum2 + (b - lum2) * eff_sat;
             }
 
-            // 8. Vignette & Lens Blur Depth visualization
-            if vig_str.abs() > 0.01 {
-                let dist2 = (nx * nx + ny * ny) * 2.2;
-                let vmul = (1.0 + vig_str * dist2 * 0.65).clamp(0.1, 1.8);
-                r *= vmul;
-                g *= vmul;
-                b *= vmul;
-            }
-
-            // 9. Film Grain
-            if p.grain > 0.5 {
-                let hash = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)).wrapping_mul(1274126177) >> 24) as f32 / 255.0 - 0.5;
-                let g_amt = hash * (p.grain / 100.0) * 0.18;
-                r += g_amt;
-                g += g_amt;
-                b += g_amt;
-            }
-
-            let rb = (r.clamp(0.0, 1.0) * 255.0) as u8;
-            let gb = (g.clamp(0.0, 1.0) * 255.0) as u8;
-            let bb = (b.clamp(0.0, 1.0) * 255.0) as u8;
-            out[dst_idx] = rb;
-            out[dst_idx + 1] = gb;
-            out[dst_idx + 2] = bb;
+            out[dst_idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            out[dst_idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            out[dst_idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
             out[dst_idx + 3] = a;
-
-            hist_r[(rb >> 2) as usize] += 1;
-            hist_g[(gb >> 2) as usize] += 1;
-            hist_b[(bb >> 2) as usize] += 1;
         }
+    }
+
+    // Local masks: each mask's own adjustments, through its weights.
+    raw_tools::apply_local_masks(&mut out, w, h, &p.masks);
+    if let Some(m) = overlay {
+        raw_tools::overlay_mask(&mut out, w, h, m);
     }
 
     // Subject-aware Lens Blur (or its depth view).
@@ -506,6 +621,47 @@ pub fn process_raw_rgba(src: &[u8], w: u32, h: u32, p: &RawDevelopParams) -> (Ve
         }
     }
 
+    // Geometry: Upright and the manual transform, with lens distortion.
+    let geo = p.geo();
+    if !geo.is_identity() {
+        out = raw_tools::warp(&out, w, h, &geo);
+    }
+
+    // Vignette and grain sit on the final frame; then the histogram.
+    for y in 0..h {
+        let ny = (y as f32 - cy) / hf;
+        for x in 0..w {
+            let nx = (x as f32 - cx) / wf;
+            let i = ((y * w + x) * 4) as usize;
+            let (mut r, mut g, mut b) = (out[i] as f32 / 255.0, out[i + 1] as f32 / 255.0, out[i + 2] as f32 / 255.0);
+            if vig_str.abs() > 0.01 {
+                let dist2 = (nx * nx + ny * ny) * 2.2;
+                let vmul = (1.0 + vig_str * dist2 * 0.65).clamp(0.1, 1.8);
+                r *= vmul;
+                g *= vmul;
+                b *= vmul;
+            }
+            if p.grain > 0.5 {
+                let hash = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)).wrapping_mul(1274126177) >> 24) as f32 / 255.0 - 0.5;
+                let g_amt = hash * (p.grain / 100.0) * 0.18;
+                r += g_amt;
+                g += g_amt;
+                b += g_amt;
+            }
+            let rb = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            let gb = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            let bb = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            out[i] = rb;
+            out[i + 1] = gb;
+            out[i + 2] = bb;
+            if out[i + 3] > 0 {
+                hist_r[(rb >> 2) as usize] += 1;
+                hist_g[(gb >> 2) as usize] += 1;
+                hist_b[(bb >> 2) as usize] += 1;
+            }
+        }
+    }
+
     (out, hist_r, hist_g, hist_b)
 }
 
@@ -513,20 +669,20 @@ fn build_curve_lut(pts: &[[f32; 2]]) -> [f32; 256] {
     let mut sorted = pts.to_vec();
     sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let mut lut = [0.0f32; 256];
-    for i in 0..256 {
+    for (i, slot) in lut.iter_mut().enumerate() {
         let x = i as f32 / 255.0;
         if sorted.is_empty() {
-            lut[i] = x;
+            *slot = x;
         } else if x <= sorted[0][0] {
-            lut[i] = sorted[0][1].clamp(0.0, 1.0);
+            *slot = sorted[0][1].clamp(0.0, 1.0);
         } else if x >= sorted[sorted.len() - 1][0] {
-            lut[i] = sorted[sorted.len() - 1][1].clamp(0.0, 1.0);
+            *slot = sorted[sorted.len() - 1][1].clamp(0.0, 1.0);
         } else {
             for win in sorted.windows(2) {
                 if x <= win[1][0] {
                     let span = (win[1][0] - win[0][0]).max(1e-5);
                     let t = ((x - win[0][0]) / span).clamp(0.0, 1.0);
-                    lut[i] = (win[0][1] + (win[1][1] - win[0][1]) * t).clamp(0.0, 1.0);
+                    *slot = (win[0][1] + (win[1][1] - win[0][1]) * t).clamp(0.0, 1.0);
                     break;
                 }
             }
@@ -581,44 +737,17 @@ fn hsl_to_rgb_f(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 }
 
 fn builtin_raw_presets() -> Vec<(&'static str, &'static str, RawDevelopParams)> {
-    let mut p_portrait = RawDevelopParams::default();
-    p_portrait.exposure = 0.2;
-    p_portrait.contrast = 14.0;
-    p_portrait.shadows = 22.0;
-    p_portrait.temp = 8.0;
-    p_portrait.vibrance = 18.0;
+    let p_portrait = RawDevelopParams { exposure: 0.2, contrast: 14.0, shadows: 22.0, temp: 8.0, vibrance: 18.0, ..RawDevelopParams::default() };
 
-    let mut p_cinema = RawDevelopParams::default();
-    p_cinema.contrast = 26.0;
-    p_cinema.highlights = -25.0;
-    p_cinema.shadows = 15.0;
-    p_cinema.grade_shd = [205.0, 0.45, -0.05];
-    p_cinema.grade_hi = [34.0, 0.35, 0.05];
-    p_cinema.vignette = -18.0;
+    let p_cinema = RawDevelopParams { contrast: 26.0, highlights: -25.0, shadows: 15.0, grade_shd: [205.0, 0.45, -0.05], grade_hi: [34.0, 0.35, 0.05], vignette: -18.0, ..RawDevelopParams::default() };
 
-    let mut p_vintage = RawDevelopParams::default();
-    p_vintage.contrast = -12.0;
-    p_vintage.blacks = 18.0;
-    p_vintage.temp = 16.0;
-    p_vintage.saturation = -22.0;
-    p_vintage.grain = 28.0;
+    let p_vintage = RawDevelopParams { contrast: -12.0, blacks: 18.0, temp: 16.0, saturation: -22.0, grain: 28.0, ..RawDevelopParams::default() };
 
-    let mut p_bw = RawDevelopParams::default();
-    p_bw.bw = true;
-    p_bw.contrast = 34.0;
-    p_bw.clarity = 25.0;
-    p_bw.blacks = -14.0;
+    let p_bw = RawDevelopParams { bw: true, contrast: 34.0, clarity: 25.0, blacks: -14.0, ..RawDevelopParams::default() };
 
-    let mut p_blur_bg = RawDevelopParams::default();
-    p_blur_bg.lens_blur_on = true;
-    p_blur_bg.lens_blur_amount = 55.0;
-    p_blur_bg.vibrance = 15.0;
+    let p_blur_bg = RawDevelopParams { lens_blur_on: true, lens_blur_amount: 55.0, vibrance: 15.0, ..RawDevelopParams::default() };
 
-    let mut p_landscape = RawDevelopParams::default();
-    p_landscape.dehaze = 22.0;
-    p_landscape.vibrance = 32.0;
-    p_landscape.highlights = -30.0;
-    p_landscape.shadows = 25.0;
+    let p_landscape = RawDevelopParams { dehaze: 22.0, vibrance: 32.0, highlights: -30.0, shadows: 25.0, ..RawDevelopParams::default() };
 
     vec![
         ("Adaptive: Portrait", "Soft Studio Portrait", p_portrait),
@@ -630,18 +759,32 @@ fn builtin_raw_presets() -> Vec<(&'static str, &'static str, RawDevelopParams)> 
     ]
 }
 
+/// The mask the preview tints, when its overlay is on.
+fn overlay_of(st: &RawDeveloperState) -> Option<LocalMask> {
+    st.selected_mask.filter(|_| st.show_mask_overlay && st.rail_tab == RawRailTab::Masking).and_then(|i| st.params.masks.get(i)).filter(|m| m.ready()).cloned()
+}
+
 fn ensure_preview_cache(app: &NephpicApp, ctx: &egui::Context) -> Option<RawPreviewCache> {
     let idx = app.ui.raw_developer.active_batch_idx;
     let params = app.ui.raw_developer.params.clone();
+    let overlay = overlay_of(&app.ui.raw_developer);
+    let layer = if idx == 0 { app.session.active().and_then(|s| s.active_layer()) } else { None };
 
     if let Some(mut cache) = ctx.data(|d| d.get_temp::<RawPreviewCache>(raw_preview_cache_id()))
         && cache.batch_idx == idx
+        && cache.layer == layer
     {
-        if cache.last_params != params {
-            let (proc_rgba, hr, hg, hb) = process_raw_rgba(&cache.source_rgba, cache.source_w, cache.source_h, &params);
+        if cache.last_params != params || cache.last_overlay != overlay {
+            let key = params.retouch_key();
+            if key != cache.retouch_key {
+                cache.retouched = retouch_rgba(&cache.source_rgba, cache.source_w, cache.source_h, &params);
+                cache.retouch_key = key;
+            }
+            let (proc_rgba, hr, hg, hb) = develop_rgba(&cache.retouched, cache.source_w, cache.source_h, &params, overlay.as_ref());
             let img = egui::ColorImage::from_rgba_unmultiplied([cache.source_w as usize, cache.source_h as usize], &proc_rgba);
             cache.after_tex.set(img, egui::TextureOptions::LINEAR);
             cache.last_params = params;
+            cache.last_overlay = overlay;
             cache.hist_r = hr;
             cache.hist_g = hg;
             cache.hist_b = hb;
@@ -650,7 +793,7 @@ fn ensure_preview_cache(app: &NephpicApp, ctx: &egui::Context) -> Option<RawPrev
         return Some(cache);
     }
 
-    // Load source pixels either from disk (batch item > 0) or from the active document
+    // Source pixels: a file of the filmstrip, or the selected layer of the document.
     let (sw, sh, srgba) = if let Some(path) = app.ui.raw_developer.batch.get(idx).and_then(|b| b.path.as_ref()) {
         let bytes = std::fs::read(path).ok()?;
         let dec = nephpic_codecs::decode(&bytes).ok()?;
@@ -658,19 +801,22 @@ fn ensure_preview_cache(app: &NephpicApp, ctx: &egui::Context) -> Option<RawPrev
         // Downscale preview to max 768px for 60fps real-time slider dragging
         downsample_preview(rgba.width(), rgba.height(), rgba.data(), 768)
     } else {
-        let st = app.session.active()?;
-        let thumb = nephpic_compose::thumbnail(&st.doc, 768);
-        (thumb.width, thumb.height, thumb.pixels)
+        layer_rgba(app, 768).ok()?
     };
 
     let before_img = egui::ColorImage::from_rgba_unmultiplied([sw as usize, sh as usize], &srgba);
     let before_tex = ctx.load_texture(format!("raw-dev-before-{idx}"), before_img, egui::TextureOptions::LINEAR);
-    let (proc_rgba, hr, hg, hb) = process_raw_rgba(&srgba, sw, sh, &params);
+    let retouched = retouch_rgba(&srgba, sw, sh, &params);
+    let (proc_rgba, hr, hg, hb) = develop_rgba(&retouched, sw, sh, &params, overlay.as_ref());
     let after_img = egui::ColorImage::from_rgba_unmultiplied([sw as usize, sh as usize], &proc_rgba);
     let after_tex = ctx.load_texture(format!("raw-dev-after-{idx}"), after_img, egui::TextureOptions::LINEAR);
 
     let cache = RawPreviewCache {
         batch_idx: idx,
+        layer,
+        retouch_key: params.retouch_key(),
+        retouched,
+        last_overlay: overlay,
         source_w: sw,
         source_h: sh,
         source_rgba: srgba,
@@ -683,6 +829,25 @@ fn ensure_preview_cache(app: &NephpicApp, ctx: &egui::Context) -> Option<RawPrev
     };
     ctx.data_mut(|d| d.insert_temp(raw_preview_cache_id(), cache.clone()));
     Some(cache)
+}
+
+/// The selected layer's pixels over the canvas as straight RGBA8, reduced so the longer side is at most `max_side`
+/// (0: full size). Only a pixel layer can be developed.
+fn layer_rgba(app: &NephpicApp, max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let st = app.session.active().ok_or_else(|| "No document is open.".to_string())?;
+    let id = st.active_layer().ok_or_else(|| "Select a layer to develop.".to_string())?;
+    let layer = st.doc.layer(id).ok_or_else(|| "The selected layer no longer exists.".to_string())?;
+    let nephpic_doc::LayerContent::Raster(surface) = &layer.content else {
+        return Err(format!("“{}” is not a pixel layer: select a pixel layer, or rasterize this one first.", layer.name));
+    };
+    let (w, h) = (st.doc.size.width, st.doc.size.height);
+    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(w, h));
+    let rgba = if surface.format() == nephpic_color::PixelFormat::RGBA8 {
+        surface.to_interleaved(rect)
+    } else {
+        surface.convert(nephpic_color::PixelFormat::RGBA8).to_interleaved(rect)
+    };
+    Ok(if max_side > 0 && w.max(h) > max_side { downsample_preview(w, h, &rgba, max_side) } else { (w, h, rgba) })
 }
 
 fn downsample_preview(w: u32, h: u32, rgba: &[u8], max_side: u32) -> (u32, u32, Vec<u8>) {
@@ -705,25 +870,45 @@ fn downsample_preview(w: u32, h: u32, rgba: &[u8], max_side: u32) -> (u32, u32, 
     (nw, nh, out)
 }
 
-fn commit_raw_to_active_doc(app: &mut NephpicApp) -> Result<(), String> {
+/// Develops the selected layer at full size and puts the result back into that layer (one undoable step). A
+/// selection limits the change to the selected pixels.
+fn commit_raw_to_active_doc(app: &mut NephpicApp) -> Result<String, String> {
     let params = app.ui.raw_developer.params.clone();
-    let st = app.session.active_mut().ok_or_else(|| "No active document".to_string())?;
-    let max_dim = st.doc.size.width.max(st.doc.size.height);
-    let src = nephpic_compose::thumbnail(&st.doc, max_dim);
-    let (processed, _, _, _) = process_raw_rgba(&src.pixels, src.width, src.height, &params);
+    let (w, h, src) = layer_rgba(app, 0)?;
+    let (mut out, _, _, _) = process_raw_rgba(&src, w, h, &params);
+    let st = app.session.active_mut().ok_or_else(|| "No document is open.".to_string())?;
+    let id = st.active_layer().ok_or_else(|| "Select a layer to develop.".to_string())?;
+    if let Some(sel) = &st.doc.selection {
+        for y in 0..h {
+            for x in 0..w {
+                let k = sel.sample_channel(x as i32, y as i32, 0).clamp(0.0, 1.0);
+                if k >= 1.0 {
+                    continue;
+                }
+                let i = ((y * w + x) * 4) as usize;
+                for c in 0..4 {
+                    out[i + c] = (src[i + c] as f32 * (1.0 - k) + out[i + c] as f32 * k).round() as u8;
+                }
+            }
+        }
+    }
     let before = Arc::clone(&st.doc);
-    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(src.width, src.height));
-    let surface = nephpic_raster::Surface::from_interleaved(nephpic_color::PixelFormat::RGBA8, rect, &processed);
+    let rect = nephpic_geom::Rect::from_size(nephpic_geom::Size::new(w, h));
+    let developed = nephpic_raster::Surface::from_interleaved(nephpic_color::PixelFormat::RGBA8, rect, &out);
     let doc = Arc::make_mut(st.doc_mut());
-    let mut layer = nephpic_doc::Layer::new("RAW Developed", nephpic_doc::LayerContent::Raster(surface));
-    layer.visible = true;
-    let id = layer.id;
-    doc.layers.push(layer);
-    st.set_active_layer(Some(id));
-    st.history.record("RAW Developer Filter", before, Default::default());
-    st.record_damage();
-    app.ui.status = "Applied RAW Developer edits as a new layer.".to_string();
-    Ok(())
+    let layer = doc.layer_mut(id).ok_or_else(|| "The selected layer no longer exists.".to_string())?;
+    let name = layer.name.clone();
+    let nephpic_doc::LayerContent::Raster(surface) = &mut layer.content else {
+        return Err(format!("“{name}” is not a pixel layer."));
+    };
+    let format = surface.format();
+    *surface = if format == nephpic_color::PixelFormat::RGBA8 { developed } else { developed.convert(format) };
+    st.history.record("RAW Developer", before, Default::default());
+    st.record_unknown_damage();
+    let msg = format!("Developed “{name}” with the RAW Developer.");
+    app.ui.status = msg.clone();
+    app.ui.status_error = false;
+    Ok(msg)
 }
 
 /// Show the full Camera Raw / RAW Developer Studio window (Images 1–12).
@@ -734,9 +919,8 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
 
     let t = crate::theme::Tokens::get(ctx);
     let screen = ctx.content_rect().size();
-    let win_w = (screen.x * 0.92).clamp(760.0, 1440.0);
-    let win_h = (screen.y * 0.88).clamp(520.0, 920.0);
-    // Lens Blur subject detection: start it on the preview's pixels, and pick up a finished one.
+    let win_w = (screen.x * 0.9).clamp(760.0, 1400.0).min(screen.x - 16.0);
+    let win_h = (screen.y * 0.86).clamp(520.0, 900.0).min(screen.y - 32.0);
     if let Some(done) = crate::raw_lens_blur::poll_subject_detection(ctx) {
         app.ui.raw_developer.lens_detecting = false;
         match done {
@@ -747,7 +931,14 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
             Err(e) => app.ui.raw_developer.status = format!("Couldn't select the subject ({e}). Lens Blur focuses on the centre."),
         }
     }
+    finish_segmentations(app, ctx);
     let preview = ensure_preview_cache(app, ctx);
+    if preview.is_none()
+        && app.ui.raw_developer.active_batch_idx == 0
+        && let Err(e) = layer_rgba(app, 64)
+    {
+        app.ui.raw_developer.status = e;
+    }
     if std::mem::take(&mut app.ui.raw_developer.lens_detect_requested)
         && !crate::raw_lens_blur::detecting(ctx)
         && let Some(pv) = preview.as_ref()
@@ -756,6 +947,8 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         app.ui.raw_developer.status = "Detecting the subject…".to_string();
         crate::raw_lens_blur::start_subject_detection(ctx, pv.source_w, pv.source_h, pv.source_rgba.clone());
     }
+    let thumbs = filmstrip_thumbnails(app, ctx);
+    let segmenting = raw_tools::segmentations_running(ctx);
 
     let mut open = app.ui.raw_developer.open;
     let mut apply_ok = false;
@@ -770,7 +963,8 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         .movable(true)
         .resizable(true)
         .default_size(Vec2::new(win_w, win_h))
-        .max_size(Vec2::new((screen.x - 16.0).max(600.0), (screen.y - 32.0).max(460.0)))
+        .min_size(Vec2::new(720.0, 480.0))
+        .max_size(Vec2::new((screen.x - 16.0).max(720.0), (screen.y - 32.0).max(480.0)))
         .frame(
             egui::Frame::NONE
                 .fill(t.chrome)
@@ -778,68 +972,72 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(egui::Margin::same(10)),
         )
-        .show(ctx, |ui| {
+        .show(ctx, |ui| crate::input_shield::fixed_body(ui, |ui| {
             let st = &mut app.ui.raw_developer;
-            let right_w = if win_w < 1020.0 { 268.0 } else { 316.0 };
+            let full_w = ui.available_width();
+            let right_w = if full_w < 1000.0 { 280.0 } else { 320.0 };
             let rail_w = 38.0;
-            let canvas_w = (ui.available_width() - right_w - rail_w - 20.0).max(260.0);
-            let main_h = (ui.available_height() - 102.0).max(260.0);
+            let canvas_w = (full_w - right_w - rail_w - 20.0).max(240.0);
+            let bottom_h = 150.0;
+            let main_h = (ui.available_height() - bottom_h).max(220.0);
 
             ui.horizontal_top(|ui| {
-                // ---- Left: Live Canvas Preview ----
-                ui.allocate_ui_with_layout(Vec2::new(canvas_w, main_h), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(canvas_w, main_h), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), t.canvas);
-                    if let Some(cache) = &preview {
-                        let scale = (rect.width() / cache.source_w as f32).min(rect.height() / cache.source_h as f32) * (st.zoom_pct / 100.0);
-                        let sz = Vec2::new(cache.source_w as f32 * scale, cache.source_h as f32 * scale);
-                        let img_rect = Rect::from_center_size(rect.center(), sz);
-                        let clipped = ui.painter().with_clip_rect(rect);
-                        if st.split_before_after {
-                            let mid_x = img_rect.center().x;
-                            let left_r = Rect::from_min_max(img_rect.min, Pos2::new(mid_x, img_rect.bottom()));
-                            let right_r = Rect::from_min_max(Pos2::new(mid_x, img_rect.top()), img_rect.max);
-                            clipped.image(cache.before_tex.id(), left_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 1.0)), Color32::WHITE);
-                            clipped.image(cache.after_tex.id(), right_r, Rect::from_min_max(Pos2::new(0.5, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
-                            clipped.line_segment([Pos2::new(mid_x, img_rect.top()), Pos2::new(mid_x, img_rect.bottom())], Stroke::new(2.0, Color32::WHITE));
-                        } else {
-                            clipped.image(cache.after_tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        }
+                // ---- Left: live preview, where the tabs' tools act ----
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(canvas_w, main_h), Sense::click_and_drag());
+                ui.painter().rect_filled(rect, CornerRadius::same(8), t.canvas);
+                if let Some(cache) = &preview {
+                    let scale = (rect.width() / cache.source_w as f32).min(rect.height() / cache.source_h as f32) * (st.zoom_pct / 100.0);
+                    let sz = Vec2::new(cache.source_w as f32 * scale, cache.source_h as f32 * scale);
+                    let img_rect = Rect::from_center_size(rect.center(), sz);
+                    let clipped = ui.painter().with_clip_rect(rect);
+                    if st.split_before_after {
+                        let mid_x = img_rect.center().x;
+                        let left_r = Rect::from_min_max(img_rect.min, Pos2::new(mid_x, img_rect.bottom()));
+                        let right_r = Rect::from_min_max(Pos2::new(mid_x, img_rect.top()), img_rect.max);
+                        clipped.image(cache.before_tex.id(), left_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 1.0)), Color32::WHITE);
+                        clipped.image(cache.after_tex.id(), right_r, Rect::from_min_max(Pos2::new(0.5, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        clipped.line_segment([Pos2::new(mid_x, img_rect.top()), Pos2::new(mid_x, img_rect.bottom())], Stroke::new(2.0, Color32::WHITE));
                     } else {
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Open a document or add images below", FontId::proportional(13.0), t.text_dim);
+                        clipped.image(cache.after_tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                     }
-                });
+                    preview_tools(ui, &t, st, cache, rect, img_rect, &resp);
+                } else {
+                    let msg = if st.status.is_empty() { "Select a pixel layer, or add images below".to_string() } else { st.status.clone() };
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), t.text_dim);
+                }
 
                 ui.add_space(6.0);
 
-                // ---- Middle-Right: Histogram + Active Tab Controls ----
+                // ---- Middle-right: histogram + the active tab's controls ----
                 ui.allocate_ui_with_layout(Vec2::new(right_w, main_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    // Live RGB Histogram (Img 1)
+                    ui.set_width(right_w);
                     if let Some(cache) = &preview {
                         draw_rgb_histogram(ui, &t, right_w - 4.0, 74.0, &cache.hist_r, &cache.hist_g, &cache.hist_b);
                     }
                     ui.add_space(6.0);
-
-                    egui::ScrollArea::vertical().id_salt("raw_dev_controls_scroll").max_height(main_h - 86.0).show(ui, |ui| match st.rail_tab {
-                        RawRailTab::Edit => draw_edit_tab(ui, &t, st, preview.as_ref(), &mut ai_auto_grade),
-                        RawRailTab::Geometry => draw_geometry_tab(ui, &t, st),
-                        RawRailTab::Remove => draw_remove_tab(ui, &t, st),
-                        RawRailTab::Masking => draw_masking_tab(ui, &t, st),
-                        RawRailTab::RedEye => draw_red_eye_tab(ui, &t, st),
-                        RawRailTab::Presets => draw_presets_tab(ui, &t, st),
+                    egui::ScrollArea::vertical().id_salt("raw_dev_controls_scroll").auto_shrink([false, false]).max_height(main_h - 86.0).show(ui, |ui| {
+                        ui.set_width(right_w - 14.0);
+                        match st.rail_tab {
+                            RawRailTab::Edit => draw_edit_tab(ui, &t, st, preview.as_ref(), &mut ai_auto_grade),
+                            RawRailTab::Geometry => draw_geometry_tab(ui, &t, st),
+                            RawRailTab::Remove => draw_remove_tab(ui, &t, st, segmenting),
+                            RawRailTab::Masking => draw_masking_tab(ui, &t, st, segmenting),
+                            RawRailTab::RedEye => draw_red_eye_tab(ui, &t, st),
+                            RawRailTab::Presets => draw_presets_tab(ui, &t, st),
+                        }
                     });
                 });
 
                 ui.add_space(4.0);
 
-                // ---- Far-Right Vertical Tool Rail (Img 1, 8, 9, 10, 11, 12) ----
+                // ---- Far-right vertical tool rail ----
                 ui.allocate_ui_with_layout(Vec2::new(rail_w, main_h), egui::Layout::top_down(egui::Align::Center), |ui| {
                     for (tab, glyph, tip) in [
                         (RawRailTab::Edit, "≡", "Edit (Light, Color, Curve, Mixer, Grading, Detail, Lens Blur, Calibration)"),
-                        (RawRailTab::Geometry, "⬚", "Crop & Geometry"),
-                        (RawRailTab::Remove, "🩹", "Remove & Distraction Removal"),
-                        (RawRailTab::Masking, "◎", "Create New Mask (Subject, Sky, Background, Objects, People)"),
-                        (RawRailTab::RedEye, "👁", "Red Eye Removal"),
+                        (RawRailTab::Geometry, "⬚", "Geometry & Upright perspective correction"),
+                        (RawRailTab::Remove, "✚", "Remove & Distraction Removal"),
+                        (RawRailTab::Masking, "◎", "Masks (Subject, Sky, Background, Objects, People, Brush, Gradients, Ranges)"),
+                        (RawRailTab::RedEye, "◉", "Red Eye Removal"),
                         (RawRailTab::Presets, "◒", "Presets & User Presets"),
                     ] {
                         let active = st.rail_tab == tab;
@@ -852,6 +1050,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                             .min_size(Vec2::splat(32.0));
                         if ui.add(btn).on_hover_text(tip).clicked() {
                             st.rail_tab = tab;
+                            st.drag_from = None;
                         }
                         ui.add_space(4.0);
                     }
@@ -860,59 +1059,107 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
 
             ui.add_space(6.0);
             ui.separator();
-            ui.add_space(4.0);
 
-            // ---- Bottom Multi-Image Batch Filmstrip + Zoom + Before/After + Cancel / OK ----
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("+ Add Images…").on_hover_text("Load multiple images to edit in batch").clicked() {
-                    add_batch_images = true;
-                }
-                let mut switch_to: Option<usize> = None;
-                for (i, item) in st.batch.iter().enumerate() {
-                    let active = st.active_batch_idx == i;
-                    let btn = egui::Button::new(RichText::new(&item.name).size(11.0).color(if active { t.primary_text } else { t.text }))
-                        .fill(if active { t.primary_bg } else { t.field })
-                        .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
-                        switch_to = Some(i);
+            // ---- Filmstrip: thumbnails with captions; files can be taken out again ----
+            let mut switch_to: Option<usize> = None;
+            let mut remove_item: Option<usize> = None;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    if ui.button("+ Add Images…").on_hover_text("Load more images to edit in batch").clicked() {
+                        add_batch_images = true;
                     }
-                }
-                if let Some(i) = switch_to {
-                    if let Some(cur) = st.batch.get_mut(st.active_batch_idx) {
-                        cur.params = st.params.clone();
-                    }
-                    st.active_batch_idx = i;
-                    st.params = st.batch[i].params.clone();
-                }
-                if st.batch.len() > 1 {
-                    if ui.button("Sync to All").on_hover_text("Copy current settings to all images in the filmstrip").clicked() {
-                        let cur = st.params.clone();
-                        for b in &mut st.batch {
-                            let own_mask = std::mem::take(&mut b.params.subject_mask);
-                            b.params = cur.clone();
-                            b.params.subject_mask = own_mask;
+                    if st.batch.len() > 1 {
+                        if ui.button("Sync to All").on_hover_text("Copy the current settings to every image (spots, eyes and masks stay with their image)").clicked() {
+                            let cur = st.params.clone();
+                            for b in &mut st.batch {
+                                let own = b.params.clone();
+                                b.params = cur.clone();
+                                b.params.keep_image_specific(&own);
+                            }
+                            st.status = format!("Synced settings to all {} images.", st.batch.len());
                         }
-                        st.status = format!("Synced RAW settings to all {} images.", st.batch.len());
+                        if ui.button("Batch Export…").clicked() {
+                            batch_export = true;
+                        }
                     }
-                    if ui.button("Batch Export…").clicked() {
-                        batch_export = true;
-                    }
-                }
+                });
+                egui::ScrollArea::horizontal().id_salt("raw_dev_filmstrip").max_height(92.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, item) in st.batch.iter().enumerate() {
+                            let active = st.active_batch_idx == i;
+                            let (tile, tile_resp) = ui.allocate_exact_size(Vec2::new(96.0, 84.0), Sense::click());
+                            let img_r = Rect::from_min_size(tile.min + Vec2::new(4.0, 4.0), Vec2::new(88.0, 58.0));
+                            ui.painter().rect_filled(tile, CornerRadius::same(8), if active { t.accent_soft } else { t.field });
+                            ui.painter().rect_stroke(tile, CornerRadius::same(8), Stroke::new(if active { 2.0 } else { 1.0 }, if active { t.accent } else { t.card_border }), StrokeKind::Inside);
+                            if let Some(Some(tex)) = thumbs.get(i) {
+                                let ts = tex.size_vec2();
+                                let k = (img_r.width() / ts.x).min(img_r.height() / ts.y);
+                                ui.painter().image(tex.id(), Rect::from_center_size(img_r.center(), ts * k), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            } else {
+                                ui.painter().rect_filled(img_r, CornerRadius::same(4), t.canvas);
+                            }
+                            let caption = egui::WidgetText::from(RichText::new(&item.name).size(10.5).color(if active { t.text } else { t.text_dim }));
+                            let galley = caption.into_galley(ui, Some(egui::TextWrapMode::Truncate), tile.width() - 8.0, egui::TextStyle::Body);
+                            ui.painter().galley(Pos2::new(tile.left() + 4.0, img_r.bottom() + 3.0), galley, t.text);
+                            let mut closed = false;
+                            if item.path.is_some() {
+                                let x_r = Rect::from_center_size(Pos2::new(img_r.right() - 7.0, img_r.top() + 7.0), Vec2::splat(16.0));
+                                let x_resp = ui.interact(x_r, ui.scope_id().with(("raw_film_close", i)), Sense::click());
+                                ui.painter().circle_filled(x_r.center(), 7.5, if x_resp.hovered() { t.danger } else { Color32::from_black_alpha(150) });
+                                let c = x_r.center();
+                                let s2 = Stroke::new(1.4, Color32::WHITE);
+                                ui.painter().line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], s2);
+                                ui.painter().line_segment([c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)], s2);
+                                if x_resp.on_hover_text("Remove from the filmstrip").clicked() {
+                                    remove_item = Some(i);
+                                    closed = true;
+                                }
+                            }
+                            if !closed && tile_resp.on_hover_text(&item.name).clicked() {
+                                switch_to = Some(i);
+                            }
+                        }
+                    });
+                });
             });
+            if let Some(i) = switch_to.filter(|i| *i != st.active_batch_idx) {
+                if let Some(cur) = st.batch.get_mut(st.active_batch_idx) {
+                    cur.params = st.params.clone();
+                }
+                st.active_batch_idx = i;
+                st.params = st.batch[i].params.clone();
+                st.selected_mask = None;
+            }
+            if let Some(i) = remove_item {
+                if let Some(cur) = st.batch.get_mut(st.active_batch_idx) {
+                    cur.params = st.params.clone();
+                }
+                st.batch.remove(i);
+                ui.ctx().data_mut(|d| d.remove::<RawPreviewCache>(raw_preview_cache_id()));
+                if st.active_batch_idx >= i && st.active_batch_idx > 0 {
+                    st.active_batch_idx -= usize::from(st.active_batch_idx > i || st.active_batch_idx >= st.batch.len());
+                }
+                st.active_batch_idx = st.active_batch_idx.min(st.batch.len().saturating_sub(1));
+                if let Some(b) = st.batch.get(st.active_batch_idx) {
+                    st.params = b.params.clone();
+                }
+                st.selected_mask = None;
+            }
 
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Zoom:").size(11.5).color(t.text_dim));
                 ui.add(egui::DragValue::new(&mut st.zoom_pct).range(25.0..=300.0).suffix("%"));
                 if ui.selectable_label(st.split_before_after, "◧ Before / After").clicked() {
                     st.split_before_after = !st.split_before_after;
                 }
-                if !st.status.is_empty() {
-                    ui.label(RichText::new(&st.status).size(11.5).color(t.accent_text));
+                let busy = segmenting > 0 || st.lens_detecting;
+                if busy {
+                    ui.add(egui::Spinner::new().size(12.0));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(egui::Button::new(RichText::new("OK").size(12.5).strong().color(t.primary_text)).fill(t.primary_bg).corner_radius(CornerRadius::same(12)).min_size(Vec2::new(76.0, 28.0)))
+                        .on_hover_text("Develop the selected layer and close")
                         .clicked()
                     {
                         apply_ok = true;
@@ -925,12 +1172,18 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     }
                     if ui.button("Reset").clicked() {
                         st.params = RawDevelopParams::default();
+                        st.selected_mask = None;
+                    }
+                    if !st.status.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&st.status).size(11.5).color(t.accent_text)).truncate());
                     }
                 });
             });
-        });
+        }));
 
     app.ui.raw_developer.open = open && !cancel && !apply_ok;
+
+    run_pending(app, ctx, preview.as_ref());
 
     if ai_auto_grade {
         app.ui.raw_developer.params.exposure = 0.25;
@@ -956,12 +1209,9 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                 let p = PathBuf::from(line.trim());
                 if p.is_file() {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("Image").to_string();
-                    app.ui.raw_developer.batch.push(BatchImageItem {
-                        path: Some(p),
-                        name,
-                        params: app.ui.raw_developer.params.clone(),
-                        selected: true,
-                    });
+                    let mut params = app.ui.raw_developer.params.clone();
+                    params.keep_image_specific(&RawDevelopParams::default());
+                    app.ui.raw_developer.batch.push(BatchImageItem { path: Some(p), name, params, selected: true });
                 }
             }
         }
@@ -974,6 +1224,9 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
             .output()
             && out.status.success()
         {
+            if let Some(cur) = app.ui.raw_developer.batch.get_mut(app.ui.raw_developer.active_batch_idx) {
+                cur.params = app.ui.raw_developer.params.clone();
+            }
             let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
             let mut exported = 0usize;
             for item in &app.ui.raw_developer.batch {
@@ -982,10 +1235,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     && let Ok(dec) = nephpic_codecs::decode(&bytes)
                 {
                     let rgba = dec.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
-                    let mut item_params = item.params.clone();
-                    // A subject mask belongs to the image it was detected on.
-                    item_params.subject_mask = crate::raw_lens_blur::MaskHandle::default();
-                    let (proc_rgba, _, _, _) = process_raw_rgba(rgba.data(), rgba.width(), rgba.height(), &item_params);
+                    let (proc_rgba, _, _, _) = process_raw_rgba(rgba.data(), rgba.width(), rgba.height(), &item.params);
                     if let Ok(img) = nephpic_codecs::Image::from_u8(rgba.width(), rgba.height(), nephpic_codecs::ChannelLayout::Rgba, proc_rgba)
                         && let Ok(png) = nephpic_codecs::encode(&img, nephpic_codecs::Format::Png, &Default::default())
                     {
@@ -999,9 +1249,398 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         }
     }
 
-    if apply_ok && let Err(e) = commit_raw_to_active_doc(app) {
-        app.ui.status = e;
-        app.ui.status_error = true;
+    if apply_ok {
+        let on_document = app.ui.raw_developer.active_batch_idx == 0;
+        let res = if on_document { commit_raw_to_active_doc(app) } else { Err("OK develops the document's selected layer: select its thumbnail first, or use Batch Export for files.".to_string()) };
+        if let Err(e) = res {
+            app.ui.raw_developer.open = true;
+            app.ui.raw_developer.status = e.clone();
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+}
+
+/// The filmstrip's thumbnails, made once per image and kept.
+fn filmstrip_thumbnails(app: &NephpicApp, ctx: &egui::Context) -> Vec<Option<egui::TextureHandle>> {
+    let layer = app.session.active().and_then(|s| s.active_layer());
+    app.ui
+        .raw_developer
+        .batch
+        .iter()
+        .map(|item| {
+            let key = egui::Id::unique(("nephpic.raw-developer.thumb", item.path.clone(), if item.path.is_none() { layer.map(|l| format!("{l:?}")) } else { None }));
+            if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+                return Some(tex);
+            }
+            let (w, h, rgba) = match &item.path {
+                Some(p) => {
+                    let bytes = std::fs::read(p).ok()?;
+                    let dec = nephpic_codecs::decode(&bytes).ok()?;
+                    let rgba = dec.convert(nephpic_codecs::ChannelLayout::Rgba, nephpic_codecs::SampleType::U8);
+                    downsample_preview(rgba.width(), rgba.height(), rgba.data(), 160)
+                }
+                None => layer_rgba(app, 160).ok()?,
+            };
+            let tex = ctx.load_texture(format!("raw-thumb-{key:?}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+            Some(tex)
+        })
+        .collect()
+}
+
+/// How the preview maps to the picture: screen points, normalized output coordinates and source coordinates.
+struct PreviewMap {
+    geo: raw_tools::Geo,
+    pw: u32,
+    ph: u32,
+    img_rect: Rect,
+    long: f32,
+}
+
+impl PreviewMap {
+    fn to_norm(&self, pos: Pos2) -> [f32; 2] {
+        [(pos.x - self.img_rect.min.x) / self.img_rect.width(), (pos.y - self.img_rect.min.y) / self.img_rect.height()]
+    }
+    fn to_src(&self, n: [f32; 2]) -> Option<(f32, f32)> {
+        raw_tools::source_point(&self.geo, self.pw, self.ph, n[0], n[1])
+    }
+    fn src_to_screen(&self, u: f32, v: f32) -> Option<Pos2> {
+        raw_tools::output_point(&self.geo, self.pw, self.ph, u, v).map(|(x, y)| Pos2::new(self.img_rect.min.x + x * self.img_rect.width(), self.img_rect.min.y + y * self.img_rect.height()))
+    }
+    fn norm_to_screen(&self, n: [f32; 2]) -> Pos2 {
+        Pos2::new(self.img_rect.min.x + n[0] * self.img_rect.width(), self.img_rect.min.y + n[1] * self.img_rect.height())
+    }
+}
+
+/// What every preview tool gets.
+struct ToolCx<'a> {
+    t: &'a crate::theme::Tokens,
+    map: PreviewMap,
+    painter: egui::Painter,
+    resp: &'a egui::Response,
+    hover: Option<Pos2>,
+    accent: Stroke,
+    white: Stroke,
+}
+
+/// The tabs' tools on the preview: guides (Geometry › Guided), healing and removal (Remove), eyes (Red Eye) and mask
+/// painting, gradients and picks (Masks), with their on-image markers.
+fn preview_tools(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState, cache: &RawPreviewCache, rect: Rect, img_rect: Rect, resp: &egui::Response) {
+    let map = PreviewMap { geo: st.params.geo(), pw: cache.source_w, ph: cache.source_h, img_rect, long: img_rect.width().max(img_rect.height()) };
+    let cx = ToolCx {
+        t,
+        hover: resp.hover_pos().filter(|p| img_rect.contains(*p)),
+        map,
+        painter: ui.painter().with_clip_rect(rect),
+        resp,
+        accent: Stroke::new(1.6, t.accent),
+        white: Stroke::new(1.2, Color32::from_white_alpha(220)),
+    };
+    match st.rail_tab {
+        RawRailTab::Geometry => geometry_tools(&cx, st),
+        RawRailTab::Remove => remove_tools(&cx, st),
+        RawRailTab::RedEye => red_eye_tools(&cx, st),
+        RawRailTab::Masking => mask_tools(ui, &cx, st, cache),
+        _ => {}
+    }
+}
+
+fn geometry_tools(cx: &ToolCx<'_>, st: &mut RawDeveloperState) {
+    // A rule-of-thirds grid to judge straightness, and the guides.
+    for k in 1..3 {
+        let x = cx.map.img_rect.left() + cx.map.img_rect.width() * k as f32 / 3.0;
+        let y = cx.map.img_rect.top() + cx.map.img_rect.height() * k as f32 / 3.0;
+        cx.painter.line_segment([Pos2::new(x, cx.map.img_rect.top()), Pos2::new(x, cx.map.img_rect.bottom())], Stroke::new(1.0, Color32::from_white_alpha(70)));
+        cx.painter.line_segment([Pos2::new(cx.map.img_rect.left(), y), Pos2::new(cx.map.img_rect.right(), y)], Stroke::new(1.0, Color32::from_white_alpha(70)));
+    }
+    for g in &st.params.geo_guides {
+        if let (Some(a), Some(b)) = (cx.map.src_to_screen(g[0], g[1]), cx.map.src_to_screen(g[2], g[3])) {
+            cx.painter.line_segment([a, b], Stroke::new(2.0, cx.t.accent));
+            cx.painter.circle_filled(a, 3.5, cx.t.accent);
+            cx.painter.circle_filled(b, 3.5, cx.t.accent);
+        }
+    }
+    if st.params.geo_upright == UprightMode::Guided {
+        if cx.resp.drag_started()
+            && let Some(p) = cx.resp.interact_pointer_pos()
+        {
+            st.drag_from = Some(cx.map.to_norm(p));
+        }
+        if let (Some(from), Some(p)) = (st.drag_from, cx.resp.interact_pointer_pos()) {
+            let a = cx.map.norm_to_screen(from);
+            cx.painter.line_segment([a, p], Stroke::new(2.0, cx.t.accent));
+            if cx.resp.drag_stopped() {
+                if let (Some(sa), Some(sb)) = (cx.map.to_src(from), cx.map.to_src(cx.map.to_norm(p)))
+                    && (a - p).length() > 12.0
+                {
+                    if st.params.geo_guides.len() >= 4 {
+                        st.params.geo_guides.remove(0);
+                    }
+                    st.params.geo_guides.push([sa.0, sa.1, sb.0, sb.1]);
+                    if st.params.geo_guides.len() >= 2 {
+                        st.pending.push(Pending::Upright(UprightMode::Guided));
+                    } else {
+                        st.status = "Draw one more guide along another edge that should be straight.".to_string();
+                    }
+                }
+                st.drag_from = None;
+            }
+        }
+    }
+}
+
+fn remove_tools(cx: &ToolCx<'_>, st: &mut RawDeveloperState) {
+    for sp in &st.params.remove_spots {
+        if let Some(c) = cx.map.src_to_screen(sp.x, sp.y) {
+            cx.painter.circle_stroke(c, sp.r * cx.map.long, cx.white);
+        }
+    }
+    let r_norm = st.params.remove_size / 1000.0;
+    if let Some(p) = cx.hover {
+        if st.remove_tool == RemoveTool::Object {
+            cx.painter.circle_stroke(p, 9.0, cx.accent);
+            cx.painter.line_segment([p - Vec2::new(14.0, 0.0), p + Vec2::new(14.0, 0.0)], cx.accent);
+            cx.painter.line_segment([p - Vec2::new(0.0, 14.0), p + Vec2::new(0.0, 14.0)], cx.accent);
+        } else {
+            cx.painter.circle_stroke(p, r_norm * cx.map.long, cx.accent);
+        }
+    }
+    if let Some(p) = cx.resp.interact_pointer_pos().filter(|p| cx.map.img_rect.contains(*p)) {
+        let n = cx.map.to_norm(p);
+        match st.remove_tool {
+            RemoveTool::Object => {
+                if cx.resp.clicked()
+                    && let Some((u, v)) = cx.map.to_src(n)
+                {
+                    st.pending.push(Pending::ObjectAt { target: raw_tools::JobTarget::Remove, u, v });
+                }
+            }
+            RemoveTool::Heal | RemoveTool::Clone => {
+                let place = cx.resp.clicked() || cx.resp.drag_started() || (cx.resp.dragged() && st.last_dab.is_none_or(|d| ((d[0] - n[0]).powi(2) + (d[1] - n[1]).powi(2)).sqrt() * cx.map.long > r_norm * cx.map.long * 1.2));
+                if place && let Some((u, v)) = cx.map.to_src(n) {
+                    st.params.remove_spots.push(Spot { x: u, y: v, r: r_norm, clone: st.remove_tool == RemoveTool::Clone });
+                    st.last_dab = Some(n);
+                }
+                if cx.resp.drag_stopped() || cx.resp.clicked() {
+                    st.last_dab = None;
+                }
+            }
+        }
+    }
+}
+
+fn red_eye_tools(cx: &ToolCx<'_>, st: &mut RawDeveloperState) {
+    for e in &st.params.red_eyes {
+        if let Some(c) = cx.map.src_to_screen(e.x, e.y) {
+            cx.painter.circle_stroke(c, e.r * cx.map.long * (0.6 + st.params.red_eye_pupil / 100.0 * 0.9), cx.accent);
+        }
+    }
+    if let Some(p) = cx.hover {
+        cx.painter.circle_stroke(p, 0.012 * cx.map.long, cx.white);
+    }
+    if cx.resp.clicked()
+        && let Some(p) = cx.resp.interact_pointer_pos()
+        && let Some((u, v)) = cx.map.to_src(cx.map.to_norm(p))
+    {
+        st.params.red_eyes.push(Eye { x: u, y: v, r: 0.012 });
+        st.status = format!("{} eye(s) corrected.", st.params.red_eyes.len());
+    }
+}
+
+fn mask_tools(ui: &egui::Ui, cx: &ToolCx<'_>, st: &mut RawDeveloperState, cache: &RawPreviewCache) {
+    let Some(mi) = st.selected_mask.filter(|i| *i < st.params.masks.len()) else { return };
+    let kind = st.params.masks[mi].kind;
+    match kind {
+        MaskKind::Linear | MaskKind::Radial => {
+            let m = &st.params.masks[mi];
+            if let (Some(a), Some(b)) = (cx.map.src_to_screen(m.a[0], m.a[1]), cx.map.src_to_screen(m.b[0], m.b[1])) {
+                if kind == MaskKind::Linear {
+                    cx.painter.line_segment([a, b], cx.accent);
+                    let dir = (b - a).normalized().rot90() * 60.0;
+                    cx.painter.line_segment([a - dir, a + dir], cx.white);
+                    cx.painter.line_segment([b - dir, b + dir], Stroke::new(1.0, Color32::from_white_alpha(120)));
+                } else {
+                    let r = Rect::from_two_pos(Pos2::new(2.0 * a.x - b.x, 2.0 * a.y - b.y), b);
+                    cx.painter.add(egui::Shape::ellipse_stroke(a, r.size() * 0.5, cx.accent));
+                }
+                cx.painter.circle_filled(a, 4.0, cx.t.accent);
+                cx.painter.circle_filled(b, 4.0, Color32::WHITE);
+            }
+            if cx.resp.drag_started()
+                && let Some(p) = cx.resp.interact_pointer_pos()
+            {
+                st.drag_from = Some(cx.map.to_norm(p));
+            }
+            if let (Some(from), Some(p)) = (st.drag_from, cx.resp.interact_pointer_pos())
+                && cx.resp.dragged()
+                && let (Some(sa), Some(sb)) = (cx.map.to_src(from), cx.map.to_src(cx.map.to_norm(p)))
+            {
+                let m = &mut st.params.masks[mi];
+                m.a = [sa.0, sa.1];
+                m.b = [sb.0, sb.1];
+            }
+            if cx.resp.drag_stopped() {
+                st.drag_from = None;
+            }
+        }
+        MaskKind::Brush => {
+            let r_norm = st.mask_brush / 100.0;
+            if let Some(p) = cx.hover {
+                cx.painter.circle_stroke(p, r_norm * cx.map.long, cx.accent);
+            }
+            if let Some(p) = cx.resp.interact_pointer_pos().filter(|p| cx.map.img_rect.contains(*p)) {
+                let n = cx.map.to_norm(p);
+                let place = cx.resp.clicked() || cx.resp.drag_started() || (cx.resp.dragged() && st.last_dab.is_none_or(|d| ((d[0] - n[0]).powi(2) + (d[1] - n[1]).powi(2)).sqrt() > r_norm * 0.35));
+                if place && let Some((u, v)) = cx.map.to_src(n) {
+                    let erase = ui.input(|i| i.modifiers.alt);
+                    st.params.masks[mi].brush.push([u, v, r_norm, if erase { -1.0 } else { 1.0 }]);
+                    st.last_dab = Some(n);
+                }
+                if cx.resp.drag_stopped() || cx.resp.clicked() {
+                    st.last_dab = None;
+                }
+            }
+        }
+        MaskKind::ColorRange => {
+            if cx.resp.clicked()
+                && let Some(p) = cx.resp.interact_pointer_pos()
+                && let Some((u, v)) = cx.map.to_src(cx.map.to_norm(p))
+            {
+                let x = ((u * cx.map.pw as f32) as u32).min(cx.map.pw.saturating_sub(1));
+                let y = ((v * cx.map.ph as f32) as u32).min(cx.map.ph.saturating_sub(1));
+                let i = ((y * cx.map.pw + x) * 4) as usize;
+                if let Some(px) = cache.retouched.get(i..i + 3) {
+                    st.params.masks[mi].color = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
+                    st.status = "Picked the colour for the Color Range mask.".to_string();
+                }
+            }
+        }
+        MaskKind::Object => {
+            if let Some(p) = cx.hover {
+                cx.painter.circle_stroke(p, 9.0, cx.accent);
+            }
+            if cx.resp.clicked()
+                && let Some(p) = cx.resp.interact_pointer_pos()
+                && let Some((u, v)) = cx.map.to_src(cx.map.to_norm(p))
+            {
+                let id = st.params.masks[mi].id;
+                st.params.masks[mi].a = [u, v];
+                st.pending.push(Pending::ObjectAt { target: raw_tools::JobTarget::Mask(id), u, v });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Carries out the tabs' requests on the preview's pixels.
+fn run_pending(app: &mut NephpicApp, ctx: &egui::Context, preview: Option<&RawPreviewCache>) {
+    let pending = std::mem::take(&mut app.ui.raw_developer.pending);
+    if pending.is_empty() {
+        return;
+    }
+    let Some(pv) = preview else {
+        app.ui.raw_developer.status = "Nothing to work on: select a pixel layer first.".to_string();
+        return;
+    };
+    for action in pending {
+        let st = &mut app.ui.raw_developer;
+        match action {
+            Pending::Upright(mode) => st.status = apply_upright(&mut st.params, mode, &pv.source_rgba, pv.source_w, pv.source_h),
+            Pending::DetectSpots { blemishes } => {
+                let found = raw_tools::detect_spots(&pv.source_rgba, pv.source_w, pv.source_h, blemishes);
+                st.status = if found.is_empty() {
+                    format!("No {} found.", if blemishes { "blemishes" } else { "dust spots" })
+                } else {
+                    format!("Healed {} {}.", found.len(), if blemishes { "blemish(es)" } else { "dust spot(s)" })
+                };
+                st.params.remove_spots.extend(found);
+            }
+            Pending::DetectRedEyes => {
+                let eyes = raw_tools::detect_red_eyes(&pv.source_rgba, pv.source_w, pv.source_h);
+                st.status = if eyes.is_empty() { "No red eyes found: click each pupil in the preview instead.".to_string() } else { format!("Found and corrected {} red eye(s).", eyes.len()) };
+                st.params.red_eyes = eyes;
+            }
+            Pending::Segment(id) => {
+                let Some(mask) = st.params.masks.iter_mut().find(|m| m.id == id) else { continue };
+                if mask.kind == MaskKind::Sky {
+                    match raw_tools::sky_mask(&pv.source_rgba, pv.source_w, pv.source_h) {
+                        Ok(m) => {
+                            mask.seg = MaskHandle(Some(Arc::new(m)));
+                            st.status = "Sky selected.".to_string();
+                        }
+                        Err(e) => st.status = e,
+                    }
+                } else {
+                    raw_tools::spawn_segmentation(ctx, raw_tools::JobTarget::Mask(id), pv.source_w, pv.source_h, pv.source_rgba.clone(), None);
+                    st.status = format!("Selecting the {}…", mask.kind.label().to_lowercase());
+                }
+            }
+            Pending::ObjectAt { target, u, v } => {
+                raw_tools::spawn_segmentation(ctx, target, pv.source_w, pv.source_h, pv.source_rgba.clone(), Some((u, v)));
+                st.status = "Selecting what you clicked…".to_string();
+            }
+        }
+    }
+}
+
+/// Upright `mode` on `params` from the lines of `rgba` (or the drawn guides); returns the status to show.
+fn apply_upright(params: &mut RawDevelopParams, mode: UprightMode, rgba: &[u8], w: u32, h: u32) -> String {
+    params.geo_upright = mode;
+    if mode == UprightMode::Off {
+        params.geo_rotate = 0.0;
+        params.geo_vertical = 0.0;
+        params.geo_horizontal = 0.0;
+        params.geo_scale = 100.0;
+        return "Upright off.".to_string();
+    }
+    let lines = if mode == UprightMode::Guided {
+        params.geo_guides.iter().map(|g| raw_tools::guide_seg(*g, w, h)).collect()
+    } else {
+        raw_tools::detect_lines(rgba, w, h)
+    };
+    let Some(x) = raw_tools::solve_upright(mode, &lines) else {
+        return if mode == UprightMode::Guided {
+            "Draw at least two guides along edges that should be straight.".to_string()
+        } else {
+            "No straight lines were found to correct from: try Guided and draw the lines.".to_string()
+        };
+    };
+    params.geo_rotate = (x[0] * 100.0).round() / 100.0;
+    params.geo_vertical = x[1].round();
+    params.geo_horizontal = x[2].round();
+    params.geo_scale = 100.0;
+    if params.geo_constrain {
+        params.geo_scale = raw_tools::constrain_scale(&params.geo(), w, h);
+    }
+    format!(
+        "Upright {}: rotate {:.1}°, vertical {:.0}, horizontal {:.0} (from {} line{}).",
+        mode.label(),
+        params.geo_rotate,
+        params.geo_vertical,
+        params.geo_horizontal,
+        lines.len(),
+        if lines.len() == 1 { "" } else { "s" }
+    )
+}
+
+/// Takes in finished on-device segmentations: a mask's selection, or a person or object to remove.
+fn finish_segmentations(app: &mut NephpicApp, ctx: &egui::Context) {
+    for (target, res) in raw_tools::poll_segmentation(ctx) {
+        let st = &mut app.ui.raw_developer;
+        match (target, res) {
+            (raw_tools::JobTarget::Mask(id), Ok(m)) => {
+                if let Some(mask) = st.params.masks.iter_mut().find(|mm| mm.id == id) {
+                    mask.seg = MaskHandle(Some(Arc::new(m)));
+                    st.status = format!("{} selected: adjust it with the sliders.", mask.kind.label());
+                }
+            }
+            (raw_tools::JobTarget::Remove, Ok(m)) => {
+                st.params.remove_regions.push(MaskHandle(Some(Arc::new(m))));
+                st.status = "Removed it and filled the area from its surroundings.".to_string();
+            }
+            (_, Err(e)) => st.status = format!("Couldn't select it: {e}"),
+        }
     }
 }
 
@@ -1313,18 +1952,64 @@ fn draw_color_wheel(ui: &mut egui::Ui, t: &crate::theme::Tokens, label: &str, wh
     full_width_slider(ui, &mut wheel[2], -1.0..=1.0);
 }
 
+/// A section title of a tab.
+fn section(ui: &mut egui::Ui, t: &crate::theme::Tokens, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).size(12.5).strong().color(t.text));
+    ui.add_space(2.0);
+}
+
+/// A row of equal-width option buttons that fills the panel; returns the index clicked.
+fn button_grid(ui: &mut egui::Ui, t: &crate::theme::Tokens, cols: usize, items: &[(&str, &str, bool)]) -> Option<usize> {
+    let mut clicked = None;
+    let gap = 6.0;
+    let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(40.0);
+    for (row_i, row) in items.chunks(cols).enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (j, (label, tip, on)) in row.iter().enumerate() {
+                let b = egui::Button::new(RichText::new(*label).size(11.5).color(if *on { Color32::WHITE } else { t.text }))
+                    .fill(if *on { t.accent } else { t.field })
+                    .stroke(Stroke::new(1.0, if *on { t.accent } else { t.card_border }))
+                    .corner_radius(CornerRadius::same(8));
+                if ui.add_sized([w, 30.0], b).on_hover_text(*tip).clicked() {
+                    clicked = Some(row_i * cols + j);
+                }
+            }
+        });
+    }
+    clicked
+}
+
 fn draw_geometry_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
     ui.label(RichText::new("Geometry").size(14.0).strong().color(t.text));
-    ui.horizontal(|ui| {
-        for (lbl, rot) in [("Off", 0.0), ("Auto", 0.0), ("Level", 0.0), ("Vertical", 0.0)] {
-            if ui.button(lbl).clicked() {
-                st.params.geo_rotate = rot;
-                st.params.geo_vertical = 0.0;
-                st.params.geo_horizontal = 0.0;
-            }
+    section(ui, t, "Upright");
+    let modes: Vec<(&str, &str, bool)> = UprightMode::ALL.iter().map(|m| (m.label(), m.tip(), st.params.geo_upright == *m)).collect();
+    if let Some(i) = button_grid(ui, t, 3, &modes) {
+        let mode = UprightMode::ALL[i];
+        st.params.geo_upright = mode;
+        if mode == UprightMode::Guided {
+            st.status = if st.params.geo_guides.len() >= 2 {
+                st.pending.push(Pending::Upright(mode));
+                "Guided Upright from your guides.".to_string()
+            } else {
+                "Drag on the photo along 2–4 edges that should be straight (verticals or horizontals).".to_string()
+            };
+        } else {
+            st.pending.push(Pending::Upright(mode));
         }
-    });
-    ui.add_space(6.0);
+    }
+    ui.checkbox(&mut st.params.geo_constrain, "Constrain crop (no empty corners)").on_hover_text("Scales the corrected photo up just enough to fill the frame");
+    if st.params.geo_upright == UprightMode::Guided {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} of 4 guides drawn", st.params.geo_guides.len())).size(11.5).color(t.text_dim));
+            if ui.small_button("Clear guides").clicked() {
+                st.params.geo_guides.clear();
+                st.pending.push(Pending::Upright(UprightMode::Guided));
+            }
+        });
+    }
+    section(ui, t, "Manual Transforms");
     slider_row(ui, "Vertical", &mut st.params.geo_vertical, -100.0..=100.0);
     slider_row(ui, "Horizontal", &mut st.params.geo_horizontal, -100.0..=100.0);
     slider_row(ui, "Rotate", &mut st.params.geo_rotate, -45.0..=45.0);
@@ -1332,66 +2017,184 @@ fn draw_geometry_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDe
     slider_row(ui, "Scale", &mut st.params.geo_scale, 50.0..=200.0);
     slider_row(ui, "Offset X", &mut st.params.geo_offset_x, -100.0..=100.0);
     slider_row(ui, "Offset Y", &mut st.params.geo_offset_y, -100.0..=100.0);
-}
-
-fn draw_remove_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
-    ui.label(RichText::new("Remove & Distraction Removal").size(14.0).strong().color(t.text));
-    slider_row(ui, "Brush Size", &mut st.params.remove_size, 1.0..=200.0);
-    ui.add_space(8.0);
-    ui.label(RichText::new("Distraction Removal").size(12.5).strong().color(t.text));
-    for item in ["Reflections", "People", "Blemishes", "Dust"] {
-        if ui.button(format!("Remove {item}")).clicked() {
-            st.status = format!("Applied {item} cleanup pass.");
-        }
+    ui.add_space(4.0);
+    if ui.button("Reset Geometry").clicked() {
+        let p = &mut st.params;
+        (p.geo_rotate, p.geo_vertical, p.geo_horizontal, p.geo_aspect, p.geo_scale, p.geo_offset_x, p.geo_offset_y) = (0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        p.geo_upright = UprightMode::Off;
+        p.geo_guides.clear();
     }
 }
 
-fn draw_masking_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
-    ui.label(RichText::new("Create New Mask").size(14.0).strong().color(t.text));
-    ui.add_space(6.0);
+fn draw_remove_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState, segmenting: usize) {
+    ui.label(RichText::new("Remove & Distraction Removal").size(14.0).strong().color(t.text));
+    section(ui, t, "Tool");
+    let tools = [
+        ("Heal", "Click or paint over a spot: it is patched from a matching area and blended in", st.remove_tool == RemoveTool::Heal),
+        ("Clone", "Click or paint: copies a matching area as it is", st.remove_tool == RemoveTool::Clone),
+        ("Remove Object", "Click a person or object in the preview to remove it", st.remove_tool == RemoveTool::Object),
+    ];
+    if let Some(i) = button_grid(ui, t, 3, &tools) {
+        st.remove_tool = [RemoveTool::Heal, RemoveTool::Clone, RemoveTool::Object][i];
+    }
+    if st.remove_tool != RemoveTool::Object {
+        slider_row(ui, "Brush Size", &mut st.params.remove_size, 2.0..=200.0);
+    } else {
+        ui.label(RichText::new("Click what to remove in the preview. It is selected on the device and filled from its surroundings.").size(11.0).color(t.text_dim));
+    }
+
+    section(ui, t, "Distraction Removal");
+    let items = [
+        ("Remove Dust", "Finds small dark specks (sensor dust) on smooth areas and heals them", false),
+        ("Remove Blemishes", "Finds small spots on skin and heals them", false),
+        ("Remove People", "Click each person to remove in the preview", st.remove_tool == RemoveTool::Object),
+        ("Clear All", "Undo every heal, clone and removal", false),
+    ];
+    match button_grid(ui, t, 2, &items) {
+        Some(0) => st.pending.push(Pending::DetectSpots { blemishes: false }),
+        Some(1) => st.pending.push(Pending::DetectSpots { blemishes: true }),
+        Some(2) => {
+            st.remove_tool = RemoveTool::Object;
+            st.status = "Click each person you want gone in the preview.".to_string();
+        }
+        Some(3) => {
+            st.params.remove_spots.clear();
+            st.params.remove_regions.clear();
+            st.params.reflections = 0.0;
+        }
+        _ => {}
+    }
+    slider_row(ui, "Reduce Reflections & Glare", &mut st.params.reflections, 0.0..=100.0);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        for kind in ["Subject", "Sky", "Background"] {
-            let sel = st.params.active_mask_kind == kind;
-            let btn = egui::Button::new(RichText::new(kind).size(12.0).color(if sel { Color32::WHITE } else { t.text }))
-                .fill(if sel { t.accent } else { t.field })
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(78.0, 44.0));
-            if ui.add(btn).clicked() {
-                st.params.active_mask_kind = kind.to_string();
-                st.status = format!("Active local mask: {kind}");
+        ui.label(RichText::new(format!("{} spot(s) · {} removal(s)", st.params.remove_spots.len(), st.params.remove_regions.len())).size(11.0).color(t.text_dim));
+        if segmenting > 0 {
+            ui.add(egui::Spinner::new().size(11.0));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(!st.params.remove_spots.is_empty() || !st.params.remove_regions.is_empty(), egui::Button::new("Undo Last").small()).clicked() {
+                let regions_first = st.remove_tool == RemoveTool::Object && !st.params.remove_regions.is_empty();
+                if regions_first || st.params.remove_spots.pop().is_none() {
+                    st.params.remove_regions.pop();
+                }
+            }
+        });
+    });
+}
+
+fn draw_masking_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState, segmenting: usize) {
+    ui.label(RichText::new("Masks").size(14.0).strong().color(t.text));
+    section(ui, t, "Create New Mask");
+    let kinds: Vec<(&str, &str, bool)> = MaskKind::ALL.iter().map(|k| (k.label(), k.how(), false)).collect();
+    if let Some(i) = button_grid(ui, t, 2, &kinds) {
+        let kind = MaskKind::ALL[i];
+        let id = st.next_mask_id;
+        st.next_mask_id += 1;
+        st.params.masks.push(LocalMask::new(kind, id));
+        st.selected_mask = Some(st.params.masks.len() - 1);
+        match kind {
+            MaskKind::Subject | MaskKind::Background | MaskKind::People | MaskKind::Sky => st.pending.push(Pending::Segment(id)),
+            _ => st.status = kind.how().to_string(),
+        }
+    }
+
+    if !st.params.masks.is_empty() {
+        section(ui, t, "Masks");
+        let mut remove: Option<usize> = None;
+        for i in 0..st.params.masks.len() {
+            let sel = st.selected_mask == Some(i);
+            let m = &mut st.params.masks[i];
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut m.visible, "").on_hover_text("Show this mask's adjustments");
+                let ready = if m.ready() { "" } else if m.kind.segmented() || m.kind == MaskKind::Sky { " (selecting…)" } else { " (draw it)" };
+                if ui.selectable_label(sel, format!("{}{ready}", m.name)).clicked() {
+                    st.selected_mask = Some(i);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("✕").on_hover_text("Delete mask").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            st.params.masks.remove(i);
+            st.selected_mask = None;
+        }
+    }
+    if segmenting > 0 {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(11.0));
+            ui.label(RichText::new("Selecting on the device…").size(11.0).color(t.text_dim));
+        });
+    }
+
+    let Some(i) = st.selected_mask.filter(|i| *i < st.params.masks.len()) else {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Create a mask, then adjust only that part of the photo.").size(11.0).color(t.text_dim));
+        return;
+    };
+    let brush = &mut st.mask_brush;
+    let overlay = &mut st.show_mask_overlay;
+    let m = &mut st.params.masks[i];
+    section(ui, t, &format!("{} — Adjustments", m.kind.label()));
+    ui.label(RichText::new(m.kind.how()).size(11.0).color(t.text_dim));
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut m.invert, "Invert");
+        ui.checkbox(overlay, "Show overlay");
+    });
+    match m.kind {
+        MaskKind::Brush => {
+            slider_row(ui, "Brush Size", brush, 0.5..=25.0);
+            slider_row(ui, "Feather", &mut m.feather, 0.0..=100.0);
+            if ui.small_button("Clear strokes").clicked() {
+                m.brush.clear();
             }
         }
-    });
-    ui.add_space(6.0);
-    for kind in ["Landscape", "Objects", "Brush (K)", "Linear Gradient (G)", "Radial Gradient (J)", "Color Range", "People"] {
-        if ui.selectable_label(st.params.active_mask_kind == kind, kind).clicked() {
-            st.params.active_mask_kind = kind.to_string();
+        MaskKind::Radial => slider_row(ui, "Feather", &mut m.feather, 0.0..=100.0),
+        MaskKind::ColorRange => {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 16.0), Sense::hover());
+                let c = m.color.map(|v| (v * 255.0) as u8);
+                ui.painter().rect_filled(r, CornerRadius::same(3), Color32::from_rgb(c[0], c[1], c[2]));
+                ui.label(RichText::new("Click a colour in the preview").size(11.0).color(t.text_dim));
+            });
+            slider_row(ui, "Range", &mut m.range, 0.0..=100.0);
         }
+        MaskKind::LuminanceRange => {
+            slider_row(ui, "From", &mut m.lum_lo, 0.0..=1.0);
+            slider_row(ui, "To", &mut m.lum_hi, 0.0..=1.0);
+            slider_row(ui, "Smoothness", &mut m.feather, 0.0..=100.0);
+        }
+        _ => {}
     }
-    if !st.params.active_mask_kind.is_empty() {
-        ui.separator();
-        ui.label(RichText::new(format!("Local Adjustments ({})", st.params.active_mask_kind)).size(12.0).strong());
-        slider_row(ui, "Mask Exposure", &mut st.params.mask_exposure, -2.0..=2.0);
-        slider_row(ui, "Mask Temp", &mut st.params.mask_temp, -100.0..=100.0);
-        slider_row(ui, "Mask Saturation", &mut st.params.mask_saturation, -100.0..=100.0);
-    }
+    slider_row(ui, "Exposure", &mut m.exposure, -4.0..=4.0);
+    slider_row(ui, "Contrast", &mut m.contrast, -100.0..=100.0);
+    slider_row(ui, "Highlights", &mut m.highlights, -100.0..=100.0);
+    slider_row(ui, "Shadows", &mut m.shadows, -100.0..=100.0);
+    slider_row(ui, "Temperature", &mut m.temp, -100.0..=100.0);
+    slider_row(ui, "Tint", &mut m.tint, -100.0..=100.0);
+    slider_row(ui, "Saturation", &mut m.saturation, -100.0..=100.0);
 }
 
 fn draw_red_eye_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
     ui.label(RichText::new("Red Eye").size(14.0).strong().color(t.text));
-    ui.horizontal(|ui| {
-        if ui.button("Auto Detect Red Eye").clicked() {
-            st.status = "Scanned image for Red Eye pupils.".to_string();
-        }
-    });
+    ui.label(RichText::new("Detect them automatically, or click each red pupil in the preview.").size(11.0).color(t.text_dim));
+    ui.add_space(4.0);
+    match button_grid(ui, t, 2, &[("Auto Detect", "Finds red, round pupils and corrects them", false), ("Clear Eyes", "Remove every correction", false)]) {
+        Some(0) => st.pending.push(Pending::DetectRedEyes),
+        Some(1) => st.params.red_eyes.clear(),
+        _ => {}
+    }
     slider_row(ui, "Pupil Size", &mut st.params.red_eye_pupil, 0.0..=100.0);
     slider_row(ui, "Darken", &mut st.params.red_eye_darken, 0.0..=100.0);
+    ui.label(RichText::new(format!("{} eye(s) corrected", st.params.red_eyes.len())).size(11.0).color(t.text_dim));
 }
 
 fn draw_presets_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDeveloperState) {
     ui.label(RichText::new("Presets").size(14.0).strong().color(t.text));
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.new_preset_name).hint_text("New preset name…").desired_width(160.0));
+        crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut st.new_preset_name).hint_text("New preset name…").desired_width(160.0));
         if ui
             .add(egui::Button::new(RichText::new("+ Save").color(Color32::WHITE)).fill(t.accent).corner_radius(CornerRadius::same(8)))
             .clicked()
@@ -1414,9 +2217,9 @@ fn draw_presets_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDev
             let cloned = st.user_presets.clone();
             for p in cloned {
                 if ui.button(&p.name).clicked() {
-                    let mask = std::mem::take(&mut st.params.subject_mask);
+                    let own = std::mem::take(&mut st.params);
                     st.params = p.params.clone();
-                    st.params.subject_mask = mask;
+                    st.params.keep_image_specific(&own);
                     st.status = format!("Applied preset '{}'.", p.name);
                 }
             }
@@ -1426,11 +2229,162 @@ fn draw_presets_tab(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut RawDev
     for (cat, name, preset_params) in builtin_raw_presets() {
         egui::CollapsingHeader::new(cat).default_open(false).show(ui, |ui| {
             if ui.button(name).clicked() {
-                let mask = std::mem::take(&mut st.params.subject_mask);
+                let own = std::mem::take(&mut st.params);
                 st.params = preset_params.clone();
-                st.params.subject_mask = mask;
+                st.params.keep_image_specific(&own);
                 st.status = format!("Applied '{name}'.");
             }
         });
     }
+}
+
+/// The agent's access to the RAW Developer (the `raw_developer` tool). `args.action` is one of:
+/// `open`, `set` (`params`: any develop settings by name), `reset`, `upright` (`mode`: off|auto|level|vertical|full),
+/// `auto_grade`, `remove_dust`, `remove_blemishes`, `red_eye`, `reduce_reflections` (`amount`), `add_mask`
+/// (`kind`, optional `invert`, `a`/`b` points, `color`, `range`, `lum_lo`/`lum_hi` and adjustments `exposure`,
+/// `contrast`, `highlights`, `shadows`, `temp`, `tint`, `saturation`), `remove_object_at` (`x`, `y` normalized),
+/// `get` and `apply` (develop the selected layer). Any action also takes `"apply": true` to develop at once.
+pub fn agent_action(app: &mut NephpicApp, args: &serde_json::Value) -> Result<String, String> {
+    use serde_json::Value;
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
+    if !app.ui.raw_developer.open && action != "get" {
+        open(app);
+    }
+    let analysis = |app: &NephpicApp| layer_rgba(app, 1024);
+    let mut msg = match action {
+        "open" => "The RAW Developer is open on the selected layer.".to_string(),
+        "get" => serde_json::to_string(&app.ui.raw_developer.params).map_err(|e| e.to_string())?,
+        "reset" => {
+            app.ui.raw_developer.params = RawDevelopParams::default();
+            "Reset every setting.".to_string()
+        }
+        "set" => {
+            let patch = args.get("params").and_then(Value::as_object).ok_or("`set` needs a `params` object")?;
+            let mut cur = serde_json::to_value(&app.ui.raw_developer.params).map_err(|e| e.to_string())?;
+            let mut unknown = Vec::new();
+            for (k, v) in patch {
+                match cur.get_mut(k) {
+                    Some(slot) => *slot = v.clone(),
+                    None => unknown.push(k.clone()),
+                }
+            }
+            let mut next: RawDevelopParams = serde_json::from_value(cur).map_err(|e| format!("bad value: {e}"))?;
+            next.keep_image_specific(&app.ui.raw_developer.params);
+            app.ui.raw_developer.params = next;
+            if unknown.is_empty() {
+                format!("Set {} setting(s).", patch.len())
+            } else {
+                format!("Set {} setting(s); unknown, ignored: {}.", patch.len() - unknown.len(), unknown.join(", "))
+            }
+        }
+        "upright" => {
+            let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("auto") {
+                "off" => UprightMode::Off,
+                "level" => UprightMode::Level,
+                "vertical" => UprightMode::Vertical,
+                "full" => UprightMode::Full,
+                "guided" => UprightMode::Guided,
+                _ => UprightMode::Auto,
+            };
+            let (w, h, rgba) = analysis(app)?;
+            apply_upright(&mut app.ui.raw_developer.params, mode, &rgba, w, h)
+        }
+        "auto_grade" => {
+            let p = &mut app.ui.raw_developer.params;
+            (p.exposure, p.contrast, p.highlights, p.shadows, p.vibrance, p.clarity) = (0.25, 18.0, -20.0, 20.0, 22.0, 12.0);
+            "Applied a balanced auto grade.".to_string()
+        }
+        "remove_dust" | "remove_blemishes" => {
+            let blemishes = action == "remove_blemishes";
+            let (w, h, rgba) = analysis(app)?;
+            let found = raw_tools::detect_spots(&rgba, w, h, blemishes);
+            let n = found.len();
+            app.ui.raw_developer.params.remove_spots.extend(found);
+            format!("Healed {n} {}.", if blemishes { "blemish(es)" } else { "dust spot(s)" })
+        }
+        "red_eye" => {
+            let (w, h, rgba) = analysis(app)?;
+            let eyes = raw_tools::detect_red_eyes(&rgba, w, h);
+            let n = eyes.len();
+            app.ui.raw_developer.params.red_eyes = eyes;
+            if n == 0 { "No red eyes were found.".to_string() } else { format!("Corrected {n} red eye(s).") }
+        }
+        "reduce_reflections" => {
+            let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(50.0) as f32;
+            app.ui.raw_developer.params.reflections = amount.clamp(0.0, 100.0);
+            format!("Reflection reduction set to {amount:.0}.")
+        }
+        "remove_object_at" => {
+            let x = args.get("x").and_then(Value::as_f64).ok_or("`remove_object_at` needs x and y (0..1)")? as f32;
+            let y = args.get("y").and_then(Value::as_f64).ok_or("`remove_object_at` needs x and y (0..1)")? as f32;
+            let (w, h, rgba) = analysis(app)?;
+            let mask = raw_tools::segment_blocking(w, h, rgba, Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))))?;
+            app.ui.raw_developer.params.remove_regions.push(MaskHandle(Some(Arc::new(mask))));
+            "Removed the object there and filled the area from its surroundings.".to_string()
+        }
+        "add_mask" => {
+            let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("subject").to_lowercase().replace([' ', '-'], "_").as_str() {
+                "sky" => MaskKind::Sky,
+                "background" => MaskKind::Background,
+                "people" | "person" => MaskKind::People,
+                "linear" | "linear_gradient" => MaskKind::Linear,
+                "radial" | "radial_gradient" => MaskKind::Radial,
+                "color" | "color_range" => MaskKind::ColorRange,
+                "luminance" | "luminance_range" => MaskKind::LuminanceRange,
+                _ => MaskKind::Subject,
+            };
+            let st = &mut app.ui.raw_developer;
+            let id = st.next_mask_id;
+            st.next_mask_id += 1;
+            let mut m = LocalMask::new(kind, id);
+            let num = |k: &str| args.get(k).and_then(Value::as_f64).map(|v| v as f32);
+            let point = |k: &str| args.get(k).and_then(Value::as_array).and_then(|a| Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32]));
+            m.invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(a) = point("a") {
+                m.a = a;
+            }
+            if let Some(b) = point("b") {
+                m.b = b;
+            }
+            if let Some(c) = args.get("color").and_then(Value::as_str).and_then(crate::macos_native::parse_hex_rgb) {
+                m.color = c.map(|v| v as f32 / 255.0);
+            }
+            for (k, slot) in [
+                ("range", &mut m.range),
+                ("feather", &mut m.feather),
+                ("lum_lo", &mut m.lum_lo),
+                ("lum_hi", &mut m.lum_hi),
+                ("exposure", &mut m.exposure),
+                ("contrast", &mut m.contrast),
+                ("highlights", &mut m.highlights),
+                ("shadows", &mut m.shadows),
+                ("temp", &mut m.temp),
+                ("tint", &mut m.tint),
+                ("saturation", &mut m.saturation),
+            ] {
+                if let Some(v) = num(k) {
+                    *slot = v;
+                }
+            }
+            if matches!(kind, MaskKind::Subject | MaskKind::Background | MaskKind::People | MaskKind::Sky) {
+                let (w, h, rgba) = analysis(app)?;
+                let seg = if kind == MaskKind::Sky { raw_tools::sky_mask(&rgba, w, h)? } else { raw_tools::segment_blocking(w, h, rgba, None)? };
+                m.seg = MaskHandle(Some(Arc::new(seg)));
+            }
+            let st = &mut app.ui.raw_developer;
+            st.params.masks.push(m);
+            st.selected_mask = Some(st.params.masks.len() - 1);
+            st.rail_tab = RawRailTab::Masking;
+            format!("Added a {} mask with its adjustments.", kind.label())
+        }
+        "apply" => String::new(),
+        other => return Err(format!("Unknown RAW Developer action “{other}”.")),
+    };
+    if action == "apply" || args.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+        let done = commit_raw_to_active_doc(app)?;
+        app.ui.raw_developer.open = false;
+        msg = if msg.is_empty() { done } else { format!("{msg} {done}") };
+    }
+    app.ui.raw_developer.status = msg.clone();
+    Ok(msg)
 }

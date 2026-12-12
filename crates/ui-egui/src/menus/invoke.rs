@@ -230,16 +230,18 @@ fn invoke_early_commands(app: &mut NephpicApp, ctx: &egui::Context, id: &str, pa
         return Some(crate::macos_native::run_instant_remove_background(app).map(|msg| json!({ "message": msg })));
     }
     #[cfg(target_os = "macos")]
-    if id == "select.subject" && params.as_object().is_none_or(|o| o.is_empty()) {
-        if let Ok(msg) = crate::macos_native::run_vision_select_subject(app) {
-            return Some(Ok(json!({ "message": msg, "engine": "macos-vision" })));
-        }
+    if id == "select.subject"
+        && params.as_object().is_none_or(|o| o.is_empty())
+        && let Ok(msg) = crate::macos_native::run_vision_select_subject(app)
+    {
+        return Some(Ok(json!({ "message": msg, "engine": "macos-vision" })));
     }
     #[cfg(target_os = "macos")]
-    if id == "layer.removeBackground" && params.as_object().is_none_or(|o| o.is_empty()) {
-        if let Ok(msg) = crate::macos_native::run_instant_remove_background(app) {
-            return Some(Ok(json!({ "message": msg, "engine": "macos-vision" })));
-        }
+    if id == "layer.removeBackground"
+        && params.as_object().is_none_or(|o| o.is_empty())
+        && let Ok(msg) = crate::macos_native::run_instant_remove_background(app)
+    {
+        return Some(Ok(json!({ "message": msg, "engine": "macos-vision" })));
     }
     if id == "help.checkForUpdates" {
         return Some(crate::updates_ui::check(app, ctx, params.clone()));

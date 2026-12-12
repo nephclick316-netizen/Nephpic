@@ -329,7 +329,7 @@ pub fn specs() -> Vec<CommandSpec> {
             journal: false,
         },
         // Photoshop: ⌘K opens Preferences › General (⌘, is Layer › Hide Layers).
-        section!("edit.preferences.general", "General…", Some("Cmd+K")),
+        section!("edit.preferences.general", "General…", None),
         section!("edit.preferences.interface", "Interface…"),
         section!("edit.preferences.workspace", "Workspace…"),
         section!("edit.preferences.tools", "Tools…"),

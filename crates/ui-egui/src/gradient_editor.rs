@@ -632,10 +632,12 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
         .open(&mut open)
         .movable(true)
         .resizable(true)
-        .default_width(560.0_f32.min(screen.x - 40.0))
-        .max_size(Vec2::new((screen.x - 32.0).max(420.0), (screen.y - 48.0).max(460.0)))
+        // A dialog-sized editor, like the reference application's, that keeps the size the user gives it.
+        .default_size(Vec2::new(560.0_f32.min(screen.x - 40.0), 640.0_f32.min(screen.y - 60.0)))
+        .min_size(Vec2::new(440.0, 420.0))
+        .max_size(Vec2::new((screen.x - 32.0).max(440.0), (screen.y - 48.0).max(460.0)))
         .frame(egui::Frame::NONE.fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(14)))
-        .show(ctx, |ui| {
+        .show(ctx, |ui| crate::input_shield::fixed_body(ui, |ui| egui::ScrollArea::vertical().id_salt("gradient_editor_body").auto_shrink([false, false]).show(ui, |ui| {
             let st = &mut app.ui.gradient_editor;
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
@@ -646,7 +648,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     ui.set_width(list_w);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Presets").size(12.0).strong().color(t.text));
-                        ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("Search").desired_width(ui.available_width()));
+                        crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut st.search).hint_text("Search").desired_width(ui.available_width()));
                     });
                     let q = st.search.to_lowercase();
                     egui::ScrollArea::vertical().id_salt("gradient_presets_grid").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -710,7 +712,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
                     if let Some((i, mut name)) = st.renaming.take() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Rename:").size(11.5));
-                            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
+                            let r = crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut name).desired_width(140.0));
                             let done = ui.button("OK").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                             if done {
                                 if let Some(p) = st.custom_presets.get_mut(i) {
@@ -753,7 +755,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
             // ── Name + New ─────────────────────────────────────────────────────────────────────────
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name:").size(12.0).color(t.text_dim));
-                ui.add(egui::TextEdit::singleline(&mut st.name).desired_width((ui.available_width() - 70.0).max(120.0)));
+                crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut st.name).desired_width((ui.available_width() - 70.0).max(120.0)));
                 if ui.button("New").on_hover_text("Save this gradient as a custom preset").clicked() {
                     st.custom_presets.push(GradientPresetItem {
                         category: "Custom".to_string(),
@@ -798,7 +800,7 @@ pub fn show_window(app: &mut NephpicApp, ctx: &egui::Context) {
             if !st.status.is_empty() {
                 ui.label(RichText::new(&st.status).size(11.5).color(t.text_dim));
             }
-        });
+        })));
 
     if do_import
         && let Some(path) = choose_path(false, "gradients.json")
@@ -1067,7 +1069,7 @@ fn solid_editor(ui: &mut egui::Ui, st: &mut GradientEditorState, t: &crate::them
                         st.stops[i].rgb = rgb;
                     }
                     let mut h = hex(st.stops[i].rgb);
-                    if ui.add(egui::TextEdit::singleline(&mut h).desired_width(64.0)).changed()
+                    if crate::input_shield::text_field(ui, egui::TextEdit::singleline(&mut h).desired_width(64.0)).changed()
                         && let Some(v) = parse_hex(&h)
                     {
                         st.stops[i].rgb = v;

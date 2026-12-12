@@ -27,12 +27,15 @@ macro_rules! tl {
 mod brush_mode_menu;
 pub mod canvas;
 pub mod ai_design;
+pub mod ai_models;
+pub mod input_shield;
 pub mod color_palette;
 pub mod gradient_editor;
 pub mod macos_native;
 pub mod nephclick_ai;
 pub mod raw_developer;
 pub mod raw_lens_blur;
+pub mod raw_tools;
 pub mod split_compare;
 mod channel_titles;
 #[cfg(not(target_arch = "wasm32"))]
