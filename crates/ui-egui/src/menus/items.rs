@@ -44,6 +44,10 @@ pub fn is_live(id: &str) -> bool {
                 | "layer.removeBackgroundVision"
                 | "filter.rawDeveloperStudio"
                 | "window.gradientEditor"
+                | "file.automate.multiPagePdf"
+                | "type.editPdf"
+                | "type.qrCode"
+                | "type.qrCodeFromClipboard"
         )
 }
 

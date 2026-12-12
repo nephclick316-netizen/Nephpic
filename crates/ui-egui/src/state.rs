@@ -249,6 +249,15 @@ pub struct UiState {
     /// Full RAW Developer Studio (Camera Raw) state.
     #[serde(skip)]
     pub raw_developer: crate::raw_developer::RawDeveloperState,
+    /// Document & PDF Editor (OCR, Tables, AI Font Matcher) state.
+    #[serde(skip)]
+    pub doc_editor: crate::doc_editor::DocEditorState,
+    /// File > Automate > Multi-Page PDF export dialog state.
+    #[serde(skip)]
+    pub multipage_pdf: crate::multipage_pdf::MultiPagePdfState,
+    /// Type > QR Code Creator & Screen Scanner state.
+    #[serde(skip)]
+    pub qr_code: crate::qr_code::QrCodeState,
     /// The tools used so far, most recent first and each one once. The first tool of a shortcut
     /// group (the tools sharing a key, [`Tool::key`]) is the one its key brings back, and the first
     /// tool of a toolbar slot is the one the slot shows, as in Photoshop (#2608, #3569). One list
@@ -613,6 +622,9 @@ impl Default for UiState {
             nephclick_ai: Default::default(),
             gradient_editor: Default::default(),
             raw_developer: Default::default(),
+            doc_editor: Default::default(),
+            multipage_pdf: Default::default(),
+            qr_code: Default::default(),
             group_tools: Vec::new(),
             spring: None,
             recent_files: Default::default(),

@@ -5,12 +5,240 @@
 //! or multi-step job) and sent to the cheapest capable model of that tier; a model OpenRouter no longer serves, that
 //! is rate-limited or refuses images or tools is skipped for the next candidate.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::Value;
 
 /// The model setting that lets the agent choose.
 pub const AUTO: &str = "auto";
+
+/// Prefix for locally installed CLI agents (e.g. `cli:claude`, `cli:codex`, `cli:gemini`, `cli:ollama:llama3.2`).
+pub const CLI_PREFIX: &str = "cli:";
+
+/// A locally installed CLI AI agent detected on this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliAgentInfo {
+    /// Stable model id, e.g. `"cli:claude"`, `"cli:codex"`, `"cli:gemini"`, `"cli:ollama:qwen2.5"`.
+    pub id: String,
+    /// Human-readable label shown in the picker.
+    pub name: String,
+    /// Executable name or provider tag.
+    pub binary: String,
+    /// Resolved executable path on disk.
+    pub path: PathBuf,
+    /// Optional sub-model name (used for Ollama models).
+    pub sub_model: Option<String>,
+}
+
+/// Whether `id` refers to a local CLI agent rather than an OpenRouter model.
+pub fn is_cli_agent(id: &str) -> bool {
+    id.starts_with(CLI_PREFIX)
+}
+
+static CLI_AGENTS: Mutex<Option<Vec<CliAgentInfo>>> = Mutex::new(None);
+static UNAVAILABLE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Marks a model id as unavailable for this session so it is hidden from the picker and skipped by Auto.
+pub fn mark_unavailable(id: &str) {
+    if let Ok(mut guard) = UNAVAILABLE.lock() {
+        guard.get_or_insert_with(HashSet::new).insert(id.to_string());
+    }
+}
+
+/// Whether `id` has been flagged unavailable during this session.
+pub fn is_unavailable(id: &str) -> bool {
+    UNAVAILABLE.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(id))).unwrap_or(false)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable(bin: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".local/bin", ".npm-global/bin", ".cargo/bin", ".volta/bin", ".bun/bin"] {
+            let p = home.join(rel);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for dir in dirs {
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Scans this computer for installed CLI AI agents (and local Ollama models) and returns only those present.
+pub fn detect_installed_cli_agents() -> Vec<CliAgentInfo> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return Vec::new();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let known: &[(&str, &str)] = &[
+            ("claude", "Claude Code CLI"),
+            ("codex", "OpenAI Codex CLI"),
+            ("gemini", "Gemini CLI"),
+            ("agy", "Antigravity CLI"),
+            ("opencode", "OpenCode CLI"),
+            ("aider", "Aider CLI"),
+            ("goose", "Goose CLI"),
+        ];
+        let mut found = Vec::new();
+        for &(bin, label) in known {
+            if let Some(path) = find_executable(bin) {
+                found.push(CliAgentInfo {
+                    id: format!("{CLI_PREFIX}{bin}"),
+                    name: label.to_string(),
+                    binary: bin.to_string(),
+                    path,
+                    sub_model: None,
+                });
+            }
+        }
+        // Detect Ollama + any locally pulled models.
+        if let Some(ollama_path) = find_executable("ollama") {
+            let mut models_added = 0usize;
+            if let Ok(out) = std::process::Command::new(&ollama_path).arg("list").output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().skip(1) {
+                    let Some(model_name) = line.split_whitespace().next() else { continue };
+                    if model_name.is_empty() {
+                        continue;
+                    }
+                    found.push(CliAgentInfo {
+                        id: format!("{CLI_PREFIX}ollama:{model_name}"),
+                        name: format!("Ollama · {model_name}"),
+                        binary: "ollama".to_string(),
+                        path: ollama_path.clone(),
+                        sub_model: Some(model_name.to_string()),
+                    });
+                    models_added += 1;
+                }
+            }
+            if models_added == 0 {
+                found.push(CliAgentInfo {
+                    id: format!("{CLI_PREFIX}ollama"),
+                    name: "Ollama (Local CLI)".to_string(),
+                    binary: "ollama".to_string(),
+                    path: ollama_path,
+                    sub_model: None,
+                });
+            }
+        }
+        found
+    }
+}
+
+/// Returns cached detected CLI agents (detecting once on first call).
+pub fn cli_agents() -> Vec<CliAgentInfo> {
+    if let Ok(mut guard) = CLI_AGENTS.lock() {
+        if let Some(list) = guard.as_ref() {
+            return list.clone();
+        }
+        let detected = detect_installed_cli_agents();
+        *guard = Some(detected.clone());
+        return detected;
+    }
+    Vec::new()
+}
+
+/// Re-scans the computer for installed CLI agents and updates the cache.
+pub fn refresh_cli_agents() -> Vec<CliAgentInfo> {
+    let detected = detect_installed_cli_agents();
+    if let Ok(mut guard) = CLI_AGENTS.lock() {
+        *guard = Some(detected.clone());
+    }
+    detected
+}
+
+/// Runs a prompt through an installed local CLI agent and returns its plain text output.
+pub fn run_cli_agent_blocking(agent_id: &str, prompt: &str) -> Result<String, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (agent_id, prompt);
+        return Err("Local CLI agents are not available in WebAssembly.".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let agents = cli_agents();
+        let Some(agent) = agents.iter().find(|a| a.id == agent_id) else {
+            return Err(format!("CLI agent `{agent_id}` is not installed on this computer."));
+        };
+        let mut cmd = std::process::Command::new(&agent.path);
+        match agent.binary.as_str() {
+            "claude" => {
+                cmd.args(["-p", prompt, "--output-format", "text"]);
+            }
+            "codex" => {
+                cmd.args(["exec", prompt]);
+            }
+            "gemini" => {
+                cmd.args(["-p", prompt]);
+            }
+            "agy" => {
+                cmd.args(["-p", prompt]);
+            }
+            "opencode" => {
+                cmd.args(["run", prompt]);
+            }
+            "aider" => {
+                cmd.args(["--message", prompt, "--no-git", "--yes"]);
+            }
+            "goose" => {
+                cmd.args(["run", "--text", prompt]);
+            }
+            "ollama" => {
+                let Some(sub) = agent.sub_model.as_deref() else {
+                    return Err("No local Ollama model is pulled yet. Run `ollama pull llama3.2` first.".to_string());
+                };
+                cmd.args(["run", sub, prompt]);
+            }
+            _ => {
+                cmd.arg(prompt);
+            }
+        }
+        let output = cmd.output().map_err(|e| format!("Failed to run {}: {e}", agent.name))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() {
+            return Err(if !stderr.is_empty() { stderr } else if !stdout.is_empty() { stdout } else { format!("{} exited with status {}", agent.name, output.status) });
+        }
+        if stdout.is_empty() && !stderr.is_empty() {
+            Ok(stderr)
+        } else {
+            Ok(stdout)
+        }
+    }
+}
 
 /// One model of the OpenRouter catalog.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,12 +410,28 @@ fn quality(id: &str) -> u8 {
     if small { 4 } else { 5 }
 }
 
+/// Filters `catalog` to ONLY models that are currently available and capable of acting as an agent.
+/// Excludes chat-only models (no tool calling), models without active pricing/endpoints, meta-routers,
+/// models that failed as unavailable in this session, and (when `require_vision` is true) text-only models.
+pub fn available_models(catalog: &[ModelInfo], require_vision: bool) -> Vec<&ModelInfo> {
+    catalog
+        .iter()
+        .filter(|m| {
+            m.tools
+                && (!require_vision || m.vision)
+                && m.prompt_price >= 0.0
+                && m.completion_price >= 0.0
+                && !m.id.starts_with("openrouter/")
+                && !is_unavailable(&m.id)
+        })
+        .collect()
+}
+
 /// Model ids to try, best first, for a request of `tier` (`vision`: the request carries an image).
 pub fn candidates(catalog: &[ModelInfo], tier: Tier, vision: bool) -> Vec<String> {
-    let usable: Vec<&ModelInfo> =
-        catalog.iter().filter(|m| m.tools && (!vision || m.vision) && m.prompt_price >= 0.0 && m.completion_price >= 0.0 && !m.id.starts_with("openrouter/")).collect();
+    let usable = available_models(catalog, vision);
     if usable.is_empty() {
-        return FALLBACK.iter().map(|s| (*s).to_string()).collect();
+        return FALLBACK.iter().filter(|id| !is_unavailable(id)).map(|s| (*s).to_string()).collect();
     }
     let pick = |min_q: u8, max_price_per_m: f64, by_quality: bool, paid_only: bool| -> Vec<String> {
         let mut list: Vec<&&ModelInfo> =

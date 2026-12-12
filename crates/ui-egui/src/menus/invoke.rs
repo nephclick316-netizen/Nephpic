@@ -226,6 +226,26 @@ fn invoke_early_commands(app: &mut NephpicApp, ctx: &egui::Context, id: &str, pa
         crate::raw_developer::open(app);
         return Some(Ok(json!({ "open": true })));
     }
+    if id == "file.automate.multiPagePdf" {
+        let mut st = std::mem::take(&mut app.ui.multipage_pdf);
+        st.open_from_session(app);
+        app.ui.multipage_pdf = st;
+        return Some(Ok(json!({ "open": true })));
+    }
+    if id == "type.editPdf" {
+        let mut st = std::mem::take(&mut app.ui.doc_editor);
+        st.open_and_scan(app);
+        app.ui.doc_editor = st;
+        return Some(Ok(json!({ "open": true })));
+    }
+    if id == "type.qrCode" {
+        app.ui.qr_code.open_with_clipboard(false);
+        return Some(Ok(json!({ "open": true })));
+    }
+    if id == "type.qrCodeFromClipboard" {
+        app.ui.qr_code.open_with_clipboard(true);
+        return Some(Ok(json!({ "open": true })));
+    }
     if id == "layer.removeBackgroundVision" {
         return Some(crate::macos_native::run_instant_remove_background(app).map(|msg| json!({ "message": msg })));
     }

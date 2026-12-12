@@ -303,6 +303,9 @@ impl NephpicApp {
         }
         crate::gradient_editor::show_window(self, &ctx);
         crate::raw_developer::show_window(self, &ctx);
+        crate::doc_editor::show_window(self, &ctx);
+        crate::multipage_pdf::show_window(self, &ctx);
+        crate::qr_code::show_window(self, &ctx);
         crate::input_shield::drop_leftover_keys(&ctx);
         smart_svg_ui::poll(self, &ctx);
         // Esc and the view keys read the window's intents last, once every UI above had its chance at Esc.

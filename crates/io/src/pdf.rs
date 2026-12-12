@@ -10,6 +10,7 @@ use nephpic_raster::Surface;
 
 use crate::{ExportResult, IoError};
 
+pub mod multipage;
 mod shapes;
 mod text;
 

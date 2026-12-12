@@ -309,7 +309,19 @@ pub fn start_fetch_openrouter_models(ctx: &egui::Context, state: &mut NephclickA
     let (tx, rx) = mpsc::channel();
     let ctx_wake = ctx.clone();
     std::thread::spawn(move || {
-        let res = curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| crate::ai_models::parse_catalog(&v));
+        // Also refresh locally installed CLI agents (claude, codex, gemini, ollama, agy, etc.).
+        let _ = crate::ai_models::refresh_cli_agents();
+        // Prefer OpenRouter's user-filtered endpoint when a key is present so only models available to this key appear.
+        let res = if !key.is_empty() {
+            curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models/user")
+                .map(|v| crate::ai_models::parse_catalog(&v))
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(Ok)
+                .unwrap_or_else(|| curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| crate::ai_models::parse_catalog(&v)))
+        } else {
+            curl_openrouter_get(&key, "https://openrouter.ai/api/v1/models").map(|v| crate::ai_models::parse_catalog(&v))
+        };
         let _ = tx.send(res);
         ctx_wake.request_repaint();
     });
@@ -329,12 +341,17 @@ fn poll_models_fetch(ctx: &egui::Context, state: &mut NephclickAiState) {
     if let Some(rx) = guard.as_ref() {
         match rx.try_recv() {
             Ok(Ok(ids)) => {
-                let n = ids.len();
+                let avail = crate::ai_models::available_models(&ids, state.config.include_canvas_vision).len();
+                let cli_n = crate::ai_models::cli_agents().len();
                 crate::ai_models::set_catalog(ids.clone());
                 state.fetched_models = ids;
                 state.fetching_models = false;
                 state.key_test_ok = Some(true);
-                state.key_test_status = format!("Loaded {n} models from OpenRouter.");
+                state.key_test_status = if cli_n > 0 {
+                    format!("Detected {cli_n} local CLI agent(s) and {avail} available OpenRouter model(s).")
+                } else {
+                    format!("Loaded {avail} available model(s) from OpenRouter.")
+                };
                 *guard = None;
             }
             Ok(Err(e)) => {
@@ -393,7 +410,7 @@ pub fn openrouter_settings_ui(state: &mut NephclickAiState, ui: &mut egui::Ui) {
     if state.fetched_models.is_empty() && !state.fetching_models {
         state.fetched_models = crate::ai_models::catalog();
     }
-    let (_, refresh) = model_picker(ui, &t, &mut state.config.model, &mut state.model_filter, &state.fetched_models, state.fetching_models, 340.0);
+    let (_, refresh) = model_picker(ui, &t, state, 340.0);
     if refresh {
         start_fetch_openrouter_models(&ctx, state);
     }
@@ -570,7 +587,7 @@ pub fn show_windows(app: &mut NephpicApp, ctx: &egui::Context) {
                     ui.label(RichText::new("Model").size(11.0).color(t.text_dim));
                     let w = ui.available_width();
                     let st = &mut app.ui.nephclick_ai;
-                    let (changed, refresh) = model_picker(ui, &t, &mut st.config.model, &mut st.model_filter, &st.fetched_models, st.fetching_models, w);
+                    let (changed, refresh) = model_picker(ui, &t, st, w);
                     if changed {
                         let _ = save_config(&st.config);
                     }
@@ -827,12 +844,20 @@ fn short_model_name(id: &str) -> String {
     id.rsplit('/').next().unwrap_or(id).to_string()
 }
 
-/// The model list: Auto first, then every model OpenRouter serves, searchable, with its price and whether it reads
-/// images. Returns whether the choice changed and whether the list should be fetched again.
-fn model_picker(ui: &mut egui::Ui, t: &crate::theme::Tokens, model: &mut String, search: &mut String, models: &[ModelInfo], fetching: bool, width: f32) -> (bool, bool) {
+/// The model list: Auto first, then detected local CLI agents installed on this computer, then ONLY available
+/// OpenRouter models that can act (and read images when canvas vision is on).
+fn model_picker(ui: &mut egui::Ui, t: &crate::theme::Tokens, st: &mut NephclickAiState, width: f32) -> (bool, bool) {
+    let model = &mut st.config.model;
+    let search = &mut st.model_filter;
+    let models = &st.fetched_models;
+    let fetching = st.fetching_models;
+    let require_vision = st.config.include_canvas_vision;
     let auto = model.as_str() == crate::ai_models::AUTO;
+    let cli_list = crate::ai_models::cli_agents();
     let label = if auto {
-        "✦ Auto · best model for each task".to_string()
+        "✦ Auto · best available model".to_string()
+    } else if let Some(cli) = cli_list.iter().find(|c| c.id == *model) {
+        format!("⌘ {} · Local CLI", cli.name)
     } else {
         models.iter().find(|m| m.id == *model).map_or_else(|| model.clone(), |m| format!("{} · {}", m.name, m.price_label()))
     };
@@ -842,19 +867,19 @@ fn model_picker(ui: &mut egui::Ui, t: &crate::theme::Tokens, model: &mut String,
     );
     let mut changed = false;
     let mut refresh = false;
-    let popup_w = width.max(320.0);
+    let popup_w = width.max(340.0);
     egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(popup_w).show(|ui| {
         ui.set_min_width(popup_w);
         let search_id = egui::Id::unique("nephclick_ai_model_search");
         crate::input_shield::guard_text(ui.ctx(), search_id);
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(search).id(search_id).hint_text("Search models…").desired_width((ui.available_width() - 86.0).max(80.0)));
+            ui.add(egui::TextEdit::singleline(search).id(search_id).hint_text("Search available models & CLIs…").desired_width((ui.available_width() - 86.0).max(80.0)));
             if ui.add_enabled(!fetching, egui::Button::new(if fetching { "Loading…" } else { "↻ Refresh" })).clicked() {
                 refresh = true;
             }
         });
         if ui
-            .selectable_label(auto, RichText::new("✦ Auto — a free or cheap model for quick edits, a stronger one for complex work").size(11.5))
+            .selectable_label(auto, RichText::new("✦ Auto — picks the best available model or local CLI").size(11.5))
             .clicked()
         {
             *model = crate::ai_models::AUTO.to_string();
@@ -863,21 +888,53 @@ fn model_picker(ui: &mut egui::Ui, t: &crate::theme::Tokens, model: &mut String,
         }
         ui.separator();
         let q = search.trim().to_lowercase();
-        egui::ScrollArea::vertical().id_salt("nephclick_ai_model_list").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-            if models.is_empty() {
-                ui.label(RichText::new(if fetching { "Loading the OpenRouter model list…" } else { "No model list yet: press Refresh." }).size(11.5).color(t.text_dim));
-            }
-            let mut listed: Vec<&ModelInfo> = models.iter().filter(|m| q.is_empty() || m.id.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q)).collect();
-            // Models that can act (call tools) first.
-            listed.sort_by_key(|m| !m.tools);
-            for m in listed {
-                let badges = format!("{}{}", if m.vision { "  · sees images" } else { "" }, if m.tools { "" } else { "  · chat only, can't act" });
-                let text = RichText::new(format!("{}  ·  {}{badges}", m.name, m.price_label())).size(11.5).color(if m.tools { t.text } else { t.text_dim });
-                if ui.selectable_label(*model == m.id, text).on_hover_text(&m.id).clicked() {
-                    *model = m.id.clone();
-                    changed = true;
-                    ui.close();
+        egui::ScrollArea::vertical().id_salt("nephclick_ai_model_list").max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+            // 1. Detected Local CLI Agents (only shows ones actually installed on this computer)
+            let matched_clis: Vec<_> = cli_list
+                .iter()
+                .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.binary.to_lowercase().contains(&q) || c.id.to_lowercase().contains(&q))
+                .collect();
+            if !matched_clis.is_empty() {
+                ui.label(RichText::new(format!("LOCAL CLI AGENTS ({} DETECTED)", matched_clis.len())).size(10.0).strong().color(t.text_dim));
+                for cli in matched_clis {
+                    let text = RichText::new(format!("⌘ {}  ·  Local CLI", cli.name)).size(11.5).color(t.text);
+                    if ui.selectable_label(*model == cli.id, text).on_hover_text(cli.path.display().to_string()).clicked() {
+                        *model = cli.id.clone();
+                        changed = true;
+                        ui.close();
+                    }
                 }
+                ui.add_space(6.0);
+                ui.separator();
+            }
+
+            // 2. Available OpenRouter Models (filtered to only available, tool-capable models)
+            let avail = crate::ai_models::available_models(models, require_vision);
+            let listed: Vec<&ModelInfo> = avail
+                .into_iter()
+                .filter(|m| q.is_empty() || m.id.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q))
+                .collect();
+            if !listed.is_empty() {
+                ui.label(RichText::new(format!("AVAILABLE CLOUD MODELS ({})", listed.len())).size(10.0).strong().color(t.text_dim));
+                for m in listed {
+                    let vision_badge = if m.vision { "  · vision" } else { "" };
+                    let text = RichText::new(format!("{}  ·  {}{vision_badge}", m.name, m.price_label())).size(11.5).color(t.text);
+                    if ui.selectable_label(*model == m.id, text).on_hover_text(&m.id).clicked() {
+                        *model = m.id.clone();
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            } else if cli_list.is_empty() {
+                ui.label(
+                    RichText::new(if fetching {
+                        "Detecting local CLIs & available OpenRouter models…"
+                    } else {
+                        "No available models found yet. Press Refresh or add an OpenRouter key."
+                    })
+                    .size(11.5)
+                    .color(t.text_dim),
+                );
             }
         });
     });
@@ -920,9 +977,14 @@ pub fn paint_agent_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, 
 }
 
 fn start_agent_turn(app: &mut NephpicApp, ctx: &egui::Context, prompt: String) {
-    if app.ui.nephclick_ai.config.api_key.trim().is_empty() {
+    let chosen_model = app.ui.nephclick_ai.config.model.trim().to_string();
+    let has_key = !app.ui.nephclick_ai.config.api_key.trim().is_empty();
+    let cli_agents = crate::ai_models::cli_agents();
+    let wants_cli = crate::ai_models::is_cli_agent(&chosen_model) || (!has_key && !cli_agents.is_empty());
+
+    if !has_key && !wants_cli {
         app.ui.nephclick_ai.settings_open = true;
-        app.ui.nephclick_ai.status = "Set and save your OpenRouter API key first.".to_string();
+        app.ui.nephclick_ai.status = "Set your OpenRouter API key, or select an installed local CLI agent.".to_string();
         return;
     }
 
@@ -978,16 +1040,55 @@ fn dispatch_openrouter_request(app: &mut NephpicApp, ctx: &egui::Context) {
     let messages = st.api_messages.clone();
     let tools = agent_tool_definitions();
 
+    // Route directly to an installed local CLI agent if selected or if no OpenRouter key is configured.
+    let cli_target: Option<String> = if let Some(p) = pinned.as_deref().filter(|id| crate::ai_models::is_cli_agent(id)) {
+        Some(p.to_string())
+    } else if crate::ai_models::is_cli_agent(&chosen) {
+        Some(chosen.clone())
+    } else if api_key.is_empty() {
+        crate::ai_models::cli_agents().first().map(|c| c.id.clone())
+    } else {
+        None
+    };
+
+    if let Some(cli_id) = cli_target {
+        let doc_summary = app.session.active().map(|s| {
+            let layers: Vec<String> = s.doc.layers.iter().take(24).map(|l| format!("{} ({})", l.name, if l.visible { "visible" } else { "hidden" })).collect();
+            format!("Active document: '{}' ({}x{} px). Layers: {}", s.doc.name, s.doc.size.width, s.doc.size.height, layers.join(", "))
+        }).unwrap_or_else(|| "No active document.".to_string());
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+        let cli_id_clone = cli_id.clone();
+        std::thread::spawn(move || {
+            let reply = run_cli_agent_turn(&cli_id_clone, &doc_summary, &messages);
+            let _ = tx.send(reply);
+            ctx_wake.request_repaint();
+        });
+        ctx.data_mut(|d| d.insert_temp(agent_response_slot_id(), AgentResponseSlot(Arc::new(Mutex::new(Some(rx))))));
+        st.busy = true;
+        st.status = format!("Running local CLI {}…", short_model_name(&cli_id));
+        return;
+    }
+
     let (tx, rx) = mpsc::channel();
     let ctx_wake = ctx.clone();
     let chosen_for_status = chosen.clone();
     std::thread::spawn(move || {
         let mut catalog = crate::ai_models::catalog();
-        if catalog.is_empty()
-            && let Ok(v) = curl_openrouter_get(&api_key, "https://openrouter.ai/api/v1/models")
-        {
-            catalog = crate::ai_models::parse_catalog(&v);
-            crate::ai_models::set_catalog(catalog.clone());
+        if catalog.is_empty() {
+            let fetched = if !api_key.is_empty() {
+                curl_openrouter_get(&api_key, "https://openrouter.ai/api/v1/models/user")
+                    .map(|v| crate::ai_models::parse_catalog(&v))
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| curl_openrouter_get(&api_key, "https://openrouter.ai/api/v1/models").ok().map(|v| crate::ai_models::parse_catalog(&v)))
+            } else {
+                None
+            };
+            if let Some(cat) = fetched {
+                catalog = cat;
+                crate::ai_models::set_catalog(catalog.clone());
+            }
         }
         let mut notes = Vec::new();
         let mut order: Vec<String> = Vec::new();
@@ -1018,6 +1119,7 @@ fn dispatch_openrouter_request(app: &mut NephpicApp, ctx: &egui::Context) {
                     let e = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("Unexpected response from OpenRouter").to_string();
                     let code = v.pointer("/error/code").map(|c| c.to_string()).unwrap_or_default();
                     if crate::ai_models::try_another_model(&format!("{e} {code}")) {
+                        crate::ai_models::mark_unavailable(model);
                         notes.push(format!("{model} was skipped ({e})."));
                         last_err = e;
                         continue;
@@ -1027,6 +1129,7 @@ fn dispatch_openrouter_request(app: &mut NephpicApp, ctx: &egui::Context) {
                 }
                 Err(e) => {
                     if crate::ai_models::try_another_model(&e) {
+                        crate::ai_models::mark_unavailable(model);
                         notes.push(format!("{model} was skipped ({e})."));
                         last_err = e;
                         continue;
@@ -1659,4 +1762,161 @@ fn show_inline_prompt_bar(app: &mut NephpicApp, ctx: &egui::Context) {
         app.ui.nephclick_ai.open = true;
         start_agent_turn(app, ctx, contextual_prompt);
     }
+}
+
+/// Runs a Nephclick AI turn through an installed local CLI agent (`claude`, `codex`, `gemini`, `ollama`, etc.)
+/// and converts any returned JSON tool calls into the standard OpenAI-compatible reply format so Nephpic's
+/// agent loop executes them identically to cloud models.
+fn run_cli_agent_turn(cli_id: &str, doc_summary: &str, messages: &[Value]) -> AgentReply {
+    let mut transcript = String::new();
+    for m in messages.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        if role == "system" {
+            continue;
+        }
+        let text = if let Some(s) = m.get("content").and_then(Value::as_str) {
+            s.to_string()
+        } else if let Some(arr) = m.get("content").and_then(Value::as_array) {
+            arr.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")
+        } else {
+            String::new()
+        };
+        if !text.trim().is_empty() {
+            transcript.push_str(&format!("{role}: {text}\n"));
+        }
+    }
+    let prompt = format!(
+        "You are Nephclick, an action-taking AI agent inside Nephpic (native Rust image editor).\n\
+         {doc_summary}\n\
+         If you want Nephpic to execute actions directly, respond with a JSON code block:\n\
+         ```json\n\
+         {{\"summary\": \"short description\", \"actions\": [{{\"tool\": \"run_command\", \"args\": {{\"command\": \"...\", \"params\": {{}}}}}}]}}\n\
+         ```\n\
+         Available tools: get_document_info, search_commands, run_command, create_text_layer, create_shape, vectorize_image, make_design_editable, remove_background_macos, ocr_extract_text_macos, generate_and_apply_palette.\n\
+         Otherwise respond concisely in plain text.\n\n\
+         Conversation:\n{transcript}"
+    );
+    let raw = crate::ai_models::run_cli_agent_blocking(cli_id, &prompt)?;
+    // Try to extract an actions JSON block if the CLI returned one.
+    let parsed_json: Option<Value> = extract_json_block(&raw).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    if let Some(v) = parsed_json
+        && let Some(actions) = v.get("actions").and_then(Value::as_array)
+        && !actions.is_empty()
+    {
+        let summary = v.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+        let tool_calls: Vec<Value> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let tool = a.get("tool").or_else(|| a.get("name")).and_then(Value::as_str)?;
+                let args = a.get("args").or_else(|| a.get("arguments")).cloned().unwrap_or_else(|| json!({}));
+                let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                Some(json!({
+                    "id": format!("cli_call_{i}"),
+                    "type": "function",
+                    "function": { "name": tool, "arguments": args_str }
+                }))
+            })
+            .collect();
+        if !tool_calls.is_empty() {
+            return Ok((
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": summary,
+                            "tool_calls": tool_calls
+                        }
+                    }]
+                }),
+                cli_id.to_string(),
+                Vec::new(),
+            ));
+        }
+    }
+    Ok((
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": raw
+                }
+            }]
+        }),
+        cli_id.to_string(),
+        Vec::new(),
+    ))
+}
+
+fn extract_json_block(text: &str) -> Option<String> {
+    if let Some(start) = text.find("```json") {
+        let rest = &text[start + 7..];
+        if let Some(end) = rest.find("```") {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    if let (Some(a), Some(b)) = (text.find('{'), text.rfind('}'))
+        && b > a
+    {
+        return Some(text[a..=b].to_string());
+    }
+    None
+}
+
+/// One-shot helper for features like AI Font Matcher: uses the configured available OpenRouter model or
+/// an installed local CLI agent (whichever is available) and returns `(answer_text, model_used)`.
+pub fn ask_ai_simple_blocking(prompt: &str, image_png: Option<&[u8]>) -> Result<(String, String), String> {
+    let cfg = load_config();
+    let chosen = cfg.model.trim();
+    let api_key = cfg.api_key.trim();
+
+    if crate::ai_models::is_cli_agent(chosen) {
+        let out = crate::ai_models::run_cli_agent_blocking(chosen, prompt)?;
+        return Ok((out, chosen.to_string()));
+    }
+
+    if !api_key.is_empty() {
+        let mut catalog = crate::ai_models::catalog();
+        if catalog.is_empty()
+            && let Ok(v) = curl_openrouter_get(api_key, "https://openrouter.ai/api/v1/models/user")
+                .or_else(|_| curl_openrouter_get(api_key, "https://openrouter.ai/api/v1/models"))
+        {
+            catalog = crate::ai_models::parse_catalog(&v);
+            crate::ai_models::set_catalog(catalog.clone());
+        }
+        let need_vision = image_png.is_some();
+        let mut order: Vec<String> = Vec::new();
+        if !chosen.is_empty() && chosen != crate::ai_models::AUTO && !crate::ai_models::is_unavailable(chosen) {
+            order.push(chosen.to_string());
+        }
+        order.extend(crate::ai_models::candidates(&catalog, Tier::Standard, need_vision));
+        let user_msg = if let Some(png) = image_png {
+            let b64 = base64_encode(png);
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}"), "detail": "high" } }
+                ]
+            })
+        } else {
+            json!({ "role": "user", "content": prompt })
+        };
+        for model in order.iter().take(4) {
+            let body = json!({ "model": model, "messages": [user_msg.clone()] });
+            if let Ok(v) = curl_openrouter_post(api_key, "https://openrouter.ai/api/v1/chat/completions", &body)
+                && let Some(content) = v.pointer("/choices/0/message/content").and_then(Value::as_str)
+            {
+                return Ok((content.trim().to_string(), model.clone()));
+            }
+        }
+    }
+
+    // Fallback to any installed local CLI agent.
+    if let Some(first_cli) = crate::ai_models::cli_agents().first() {
+        let out = crate::ai_models::run_cli_agent_blocking(&first_cli.id, prompt)?;
+        return Ok((out, first_cli.id.clone()));
+    }
+
+    Err("No OpenRouter API key or installed local CLI agent (claude, codex, gemini, ollama, etc.) was detected.".to_string())
 }
